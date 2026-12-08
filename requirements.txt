@@ -1,0 +1,13 @@
+# Pinned dependencies for VCL-FPFT Phase 1 reproduction.
+# Note: Google Colab already ships torch and torchvision with CUDA support.
+# On Colab, do NOT overwrite Colab's preinstalled torch/torchvision; instead
+# install only the missing packages (e.g., `pip install pyro-ppl==1.9.1 medmnist==3.0.2`).
+torch==2.5.1
+torchvision==0.20.1
+pyro-ppl==1.9.1
+medmnist==3.0.2
+scikit-learn==1.6.1
+tqdm==4.67.1
+matplotlib==3.10.0
+numpy==2.0.2
+pytest==8.3.4
