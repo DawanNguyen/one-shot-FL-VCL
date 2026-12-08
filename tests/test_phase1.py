@@ -299,3 +299,59 @@ def test_five_seed_runner_aggregation_and_resume(tmp_path):
     summary_resumed = runner.run_seeds(args, runner_fn=fake_runner)
     assert calls == []
     assert summary_resumed["metrics"]["class_il_avg_acc"]["mean"] == pytest.approx(77.0)
+
+
+@pytest.mark.parametrize("preset", ["fixed", "original"])
+def test_debug_cli_end_to_end_synthetic_bloodmnist(tmp_path, monkeypatch, preset):
+    """Execute run_vcl_fpft.py --debug end-to-end on synthetic 8-class BloodMNIST-shaped data."""
+    rng = np.random.default_rng(99)
+    probs = np.array([0.07, 0.18, 0.09, 0.17, 0.07, 0.08, 0.19, 0.15])
+    probs = probs / probs.sum()
+
+    def _make_ds(n_samples: int):
+        y = rng.choice(8, size=n_samples, p=probs)
+        x = torch.randn(n_samples, 3, 8, 8)
+        return TensorDataset(x, torch.tensor(y, dtype=torch.long)), y
+
+    tr_ds, y_tr = _make_ds(600)
+    va_ds, _ = _make_ds(160)
+    te_ds, _ = _make_ds(240)
+
+    class _PatchedEmbedder(vcl.MobileNetAttentionEmbedder):
+        def __init__(self, embed_dim=128, backbone_trainable=True, in_channels=3,
+                     fix_bn=False, base_model=None, pretrained=True):
+            super().__init__(
+                embed_dim=embed_dim,
+                backbone_trainable=backbone_trainable,
+                in_channels=in_channels,
+                fix_bn=fix_bn,
+                base_model=_SyntheticBaseModel(in_channels),
+                pretrained=False,
+            )
+
+    monkeypatch.setattr(
+        vcl,
+        "build_medmnist",
+        lambda name, data_root="./data": (tr_ds, va_ds, te_ds, y_tr, 3, 8),
+    )
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", _PatchedEmbedder)
+
+    out_dir = tmp_path / preset
+    summary = runner.main([
+        "--preset", preset,
+        "--dataset", "bloodmnist",
+        "--partition-mode", "dirichlet",
+        "--alpha", "0.3",
+        "--num-tasks", "4",
+        "--seeds", "42",
+        "--debug",
+        "--no-resume",
+        "--output-dir", str(out_dir),
+    ])
+
+    assert summary["preset"] == preset
+    assert (out_dir / "seed_42.json").exists()
+    assert (out_dir / "summary.json").exists()
+    assert "class_il_avg_acc" in summary["metrics"]
+    assert "task_il_avg_acc" in summary["metrics"]
+

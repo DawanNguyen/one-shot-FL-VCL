@@ -1,4 +1,6 @@
+import os
 import random
+import sys
 from dataclasses import dataclass, asdict
 from typing import Tuple, List, Dict, Optional, Any
 
@@ -16,16 +18,6 @@ except ImportError:  # pragma: no cover - allows CPU-only unit tests without tor
     T = None
     mobilenet_v2 = None
     MobileNet_V2_Weights = None
-
-try:
-    import pyro
-    import pyro.distributions as dist
-    from pyro.infer import SVI, Trace_ELBO
-except ImportError:  # pragma: no cover - allows CPU-only unit tests without pyro
-    pyro = None
-    dist = None
-    SVI = None
-    Trace_ELBO = None
 
 # =========================================================
 # Config
@@ -202,8 +194,8 @@ def set_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    if pyro is not None:
-        pyro.set_rng_seed(seed)
+    if "pyro" in sys.modules:
+        sys.modules["pyro"].set_rng_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
@@ -284,6 +276,7 @@ def build_medmnist(name: str, data_root: str = "./data"):
     ])
     te_transform = tr_transform
 
+    os.makedirs(data_root, exist_ok=True)
     train_ds = DataClass(split="train", transform=tr_transform, download=True, root=data_root)
     val_ds = DataClass(split="val", transform=te_transform, download=True, root=data_root)
     test_ds = DataClass(split="test", transform=te_transform, download=True, root=data_root)
@@ -744,6 +737,10 @@ def fit_feature_gaussians_vi_diag(
     steps: int = NUM_SVI_STEPS,
     lr: float = SVI_LR,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    import pyro
+    import pyro.distributions as dist
+    from pyro.infer import SVI, Trace_ELBO
+
     assert Z.ndim == 2 and Y.ndim == 1
     D = Z.size(1)
     pyro.clear_param_store()
@@ -1197,13 +1194,44 @@ def run_continual_shared_head(
     }
 
 
-def _make_debug_subset(ds, max_samples: int = 250, seed: int = 42):
-    """Subsample dataset deterministically for --debug smoke checks."""
+def _extract_ds_labels(ds) -> np.ndarray:
+    """Extract integer labels from a dataset without triggering transforms if .labels exists."""
+    raw = getattr(ds, "labels", None)
+    if raw is not None:
+        arr = np.asarray(raw)
+        return arr.reshape(-1).astype(int)
+    ys = []
+    for i in range(len(ds)):
+        y = ds[i][1]
+        if np.ndim(y) > 0:
+            y = y[0]
+        ys.append(int(y))
+    return np.array(ys, dtype=int)
+
+
+def _make_debug_subset(ds, max_samples: int = 400, seed: int = 42, labels: Optional[np.ndarray] = None):
+    """Stratified deterministic subsampling for --debug smoke checks so every class is covered."""
     if len(ds) <= max_samples:
         return ds
     rng = np.random.default_rng(seed)
-    idx = rng.choice(len(ds), size=max_samples, replace=False)
-    return Subset(ds, np.sort(idx).tolist())
+    ys = labels if labels is not None else _extract_ds_labels(ds)
+    classes = np.unique(ys)
+    per_cls = max(1, max_samples // max(1, len(classes)))
+    chosen_parts = []
+    chosen_set = set()
+    for c in classes:
+        cls_idx = np.where(ys == c)[0]
+        take = min(len(cls_idx), per_cls)
+        picked = rng.choice(cls_idx, size=take, replace=False)
+        chosen_parts.append(picked)
+        chosen_set.update(picked.tolist())
+    chosen = np.concatenate(chosen_parts) if chosen_parts else np.array([], dtype=int)
+    if len(chosen) < max_samples:
+        remaining = np.array([i for i in range(len(ds)) if i not in chosen_set], dtype=int)
+        if len(remaining) > 0:
+            extra = rng.choice(remaining, size=min(max_samples - len(chosen), len(remaining)), replace=False)
+            chosen = np.concatenate([chosen, extra])
+    return Subset(ds, np.sort(chosen).tolist())
 
 
 # =========================================================
@@ -1224,16 +1252,18 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
         cfg.dataset, data_root=cfg.data_root
     )
     if cfg.debug:
-        train_ds = _make_debug_subset(train_ds, max_samples=max(250, cfg.num_clients * 20), seed=cfg.seed)
-        val_ds = _make_debug_subset(val_ds, max_samples=100, seed=cfg.seed)
-        test_ds = _make_debug_subset(test_ds, max_samples=200, seed=cfg.seed)
+        train_ds = _make_debug_subset(
+            train_ds, max_samples=max(400, cfg.num_clients * 40), seed=cfg.seed, labels=y_train_all
+        )
+        val_ds = _make_debug_subset(val_ds, max_samples=160, seed=cfg.seed)
+        test_ds = _make_debug_subset(test_ds, max_samples=240, seed=cfg.seed)
         y_train_all = np.array([
             int(train_ds[i][1] if np.ndim(train_ds[i][1]) == 0 else train_ds[i][1][0])
             for i in range(len(train_ds))
         ], dtype=int)
 
     total_synth = int(cfg.per_class_synth * num_classes)
-    min_size = min(cfg.min_size, max(5, len(y_train_all) // (cfg.num_clients * 2))) if cfg.debug else cfg.min_size
+    min_size = min(cfg.min_size, max(5, len(y_train_all) // (cfg.num_clients * 4))) if cfg.debug else cfg.min_size
 
     # ---- partition train across clients ----
     if cfg.partition_mode == "dirichlet":
