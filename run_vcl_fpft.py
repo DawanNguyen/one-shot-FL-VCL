@@ -98,7 +98,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--head-epochs", type=int, default=None)
     parser.add_argument("--num-tasks", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
-    parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument(
+        "--amp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable CUDA float16 AMP during local training and embedding/eval passes.",
+    )
     parser.add_argument("--replay-per-old-class", type=int, default=None)
     return parser
 
@@ -120,6 +126,7 @@ def build_config_from_args(args: argparse.Namespace, seed: Optional[int] = None)
         "num_tasks": args.num_tasks,
         "batch_size": args.batch_size,
         "num_workers": args.num_workers,
+        "use_amp": bool(args.amp),
         "replay_per_old_class": args.replay_per_old_class,
         "debug": bool(args.debug),
     }

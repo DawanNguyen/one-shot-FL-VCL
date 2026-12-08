@@ -144,6 +144,7 @@ class VCLConfig:
     fix_bn: bool = True
     fix_dirichlet: bool = True
     kd_seen_only: bool = True
+    use_amp: bool = False
     debug: bool = False
 
     @classmethod
@@ -635,10 +636,16 @@ def make_client_loaders(
     weights = 1.0 / (class_counts[labels] + 1e-6)
     sampler = WeightedRandomSampler(weights, len(weights), replacement=True)
 
-    tr_loader = DataLoader(tr_subset, batch_size=batch_size, sampler=sampler,
-                           num_workers=num_workers, pin_memory=pin_memory, drop_last=False)
-    va_loader = DataLoader(va_subset, batch_size=batch_size, shuffle=False,
-                           num_workers=num_workers, pin_memory=pin_memory, drop_last=False)
+    tr_loader = DataLoader(
+        tr_subset, batch_size=batch_size, sampler=sampler,
+        num_workers=num_workers, pin_memory=pin_memory,
+        persistent_workers=(num_workers > 0), drop_last=False,
+    )
+    va_loader = DataLoader(
+        va_subset, batch_size=batch_size, shuffle=False,
+        num_workers=num_workers, pin_memory=pin_memory,
+        persistent_workers=(num_workers > 0), drop_last=False,
+    )
     return tr_loader, va_loader
 
 
@@ -653,9 +660,13 @@ def train_embedder_ce(
     epochs: int = EPOCHS_EMB,
     lr: float = LR_EMB,
     device: str = DEVICE,
+    use_amp: bool = False,
 ):
     backbone.to(device)
     clf.to(device)
+
+    amp_enabled = bool(use_amp and str(device).startswith("cuda"))
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
     params = list(backbone.parameters()) + list(clf.parameters())
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
@@ -672,13 +683,19 @@ def train_embedder_ce(
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True).view(-1).long()
 
-            z = backbone(x)
-            logits = clf(z)
-            loss = F.cross_entropy(logits, y)
-
             opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                z = backbone(x)
+                logits = clf(z)
+                loss = F.cross_entropy(logits, y)
+
+            if amp_enabled:
+                scaler.scale(loss).backward()
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                opt.step()
 
             bs = x.size(0)
             loss_accum += loss.item() * bs
@@ -694,9 +711,10 @@ def train_embedder_ce(
             for x, y in val_loader:
                 x = x.to(device, non_blocking=True)
                 y = y.to(device, non_blocking=True).view(-1).long()
-                z = backbone(x)
-                logits = clf(z)
-                val = F.cross_entropy(logits, y).item()
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                    z = backbone(x)
+                    logits = clf(z)
+                    val = F.cross_entropy(logits, y).item()
                 bs = x.size(0)
                 val_loss += val * bs
                 m += bs
@@ -710,16 +728,25 @@ def train_embedder_ce(
 # =========================================================
 # Collect embeddings from a backbone
 # =========================================================
-def collect_embeddings(backbone, loader, normalize: bool = True, device: Optional[str] = None):
+def collect_embeddings(
+    backbone,
+    loader,
+    normalize: bool = True,
+    device: Optional[str] = None,
+    use_amp: bool = False,
+):
     if device is None:
         device = str(next(backbone.parameters()).device)
+    amp_enabled = bool(use_amp and str(device).startswith("cuda"))
     backbone.eval()
     Z, Y = [], []
     with torch.no_grad():
         for x, y in loader:
             x = x.to(device, non_blocking=True)
             y = y.view(-1).long()
-            z = backbone(x)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                z = backbone(x)
+            z = z.float()
             if normalize:
                 z = F.normalize(z, p=2, dim=1)
             Z.append(z.cpu())
@@ -955,15 +982,20 @@ def eval_class_il_on_subset(
     num_workers: int = N_WORKERS,
     pin_memory: bool = PIN,
     device: Optional[str] = None,
+    use_amp: bool = False,
 ) -> float:
     """Evaluate accuracy on ds restricted to eval_class_ids, predicting among logit_class_ids."""
     if logit_class_ids is None:
         logit_class_ids = eval_class_ids
     if device is None:
         device = str(next(head.parameters()).device)
+    amp_enabled = bool(use_amp and str(device).startswith("cuda"))
     idx = make_task_subset_indices(ds, eval_class_ids)
-    loader = DataLoader(Subset(ds, idx), batch_size=batch_size, shuffle=False,
-                        num_workers=num_workers, pin_memory=pin_memory)
+    loader = DataLoader(
+        Subset(ds, idx), batch_size=batch_size, shuffle=False,
+        num_workers=num_workers, pin_memory=pin_memory,
+        persistent_workers=(num_workers > 0),
+    )
     head.eval()
     backbone.eval()
     tot, cor = 0, 0
@@ -971,8 +1003,9 @@ def eval_class_il_on_subset(
         for x, y in loader:
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True).view(-1).long()
-            z = F.normalize(backbone(x), p=2, dim=1)
-            logits = head(z)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                z = F.normalize(backbone(x).float(), p=2, dim=1)
+                logits = head(z)
             logits = mask_logits_to_classes(logits, logit_class_ids)
             pred = logits.argmax(1)
             tot += x.size(0)
@@ -1137,6 +1170,7 @@ def run_continual_shared_head(
                 num_workers=cfg.num_workers,
                 pin_memory=pin_memory,
                 device=str(device),
+                use_amp=cfg.use_amp,
             )
             acc_til = eval_class_il_on_subset(
                 global_backbone,
@@ -1148,6 +1182,7 @@ def run_continual_shared_head(
                 num_workers=cfg.num_workers,
                 pin_memory=pin_memory,
                 device=str(device),
+                use_amp=cfg.use_amp,
             )
             class_il_acc_matrix[task_id, k] = acc_cil
             task_il_acc_matrix[task_id, k] = acc_til
@@ -1167,6 +1202,7 @@ def run_continual_shared_head(
         num_workers=cfg.num_workers,
         pin_memory=pin_memory,
         device=str(device),
+        use_amp=cfg.use_amp,
     )
     print(f"[FINAL TEST] overall acc={overall:.2f}% (class-IL, all classes)")
 
@@ -1329,7 +1365,7 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
         train_embedder_ce(
             client_backbones[cid], client_clfs[cid],
             client_tr_loaders[cid], client_va_loaders[cid],
-            epochs=cfg.epochs_emb, lr=cfg.lr_emb, device=device
+            epochs=cfg.epochs_emb, lr=cfg.lr_emb, device=device, use_amp=cfg.use_amp
         )
 
     global_backbone = MobileNetAttentionEmbedder(
@@ -1346,7 +1382,9 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
     # ---- Fit per-client class Gaussians on embeddings ----
     client_gauss: List[Tuple[torch.Tensor, torch.Tensor]] = []
     for cid in range(cfg.num_clients):
-        Zc, Yc = collect_embeddings(global_backbone, client_tr_loaders[cid], normalize=True, device=device)
+        Zc, Yc = collect_embeddings(
+            global_backbone, client_tr_loaders[cid], normalize=True, device=device, use_amp=cfg.use_amp
+        )
         if cfg.fit_mode == "vi_diag":
             mu, L = fit_feature_gaussians_vi_diag(Zc, Yc, num_classes, steps=cfg.num_svi_steps, lr=cfg.svi_lr)
         elif cfg.fit_mode == "moments_full":
@@ -1423,21 +1461,26 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
         print(f"[Head(SYN) ep={ep:02d}] loss={run_loss / max(1, total):.4f} acc={100.0 * correct / max(1, total):.2f}%")
 
     # ---- Evaluate one-shot head on real test (all classes) ----
-    test_loader = DataLoader(test_ds, batch_size=cfg.batch_size, shuffle=False,
-                             num_workers=cfg.num_workers, pin_memory=pin_memory)
+    test_loader = DataLoader(
+        test_ds, batch_size=cfg.batch_size, shuffle=False,
+        num_workers=cfg.num_workers, pin_memory=pin_memory,
+        persistent_workers=(cfg.num_workers > 0),
+    )
     head.eval()
     global_backbone.eval()
     tot = 0
     cor = 0
     run = 0.0
+    amp_enabled = bool(cfg.use_amp and str(device).startswith("cuda"))
     with torch.no_grad():
         pbar = tqdm(test_loader, desc="Head(EVAL real)", ncols=0, leave=False)
         for x, y in pbar:
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True).view(-1).long()
-            z = F.normalize(global_backbone(x), p=2, dim=1)
-            logits = head(z)
-            loss = F.cross_entropy(logits, y)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                z = F.normalize(global_backbone(x).float(), p=2, dim=1)
+                logits = head(z)
+                loss = F.cross_entropy(logits, y)
             bs = x.size(0)
             tot += bs
             run += loss.item() * bs

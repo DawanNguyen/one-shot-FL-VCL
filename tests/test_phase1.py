@@ -355,3 +355,61 @@ def test_debug_cli_end_to_end_synthetic_bloodmnist(tmp_path, monkeypatch, preset
     assert "class_il_avg_acc" in summary["metrics"]
     assert "task_il_avg_acc" in summary["metrics"]
 
+
+def test_amp_and_num_workers_cli_and_cpu_noop(tmp_path, monkeypatch):
+    """Verify --amp/--no-amp and --num-workers CLI parsing, safe CPU no-op, and JSON recording."""
+    parser = runner.build_parser()
+
+    args_default = parser.parse_args(["--preset", "fixed"])
+    cfg_default = runner.build_config_from_args(args_default)
+    assert cfg_default.use_amp is False
+    assert cfg_default.num_workers == 0
+
+    args_amp = parser.parse_args(["--preset", "fixed", "--amp", "--num-workers", "2"])
+    cfg_amp = runner.build_config_from_args(args_amp)
+    assert cfg_amp.use_amp is True
+    assert cfg_amp.num_workers == 2
+
+    # Verify --amp runs cleanly on CPU (safe no-op to FP32) and records use_amp/num_workers in JSON
+    rng = np.random.default_rng(7)
+    y = rng.integers(0, 4, size=80)
+    ds = TensorDataset(torch.randn(80, 3, 8, 8), torch.tensor(y, dtype=torch.long))
+
+    class _PatchedEmbedder(vcl.MobileNetAttentionEmbedder):
+        def __init__(self, embed_dim=128, backbone_trainable=True, in_channels=3,
+                     fix_bn=False, base_model=None, pretrained=True):
+            super().__init__(
+                embed_dim=embed_dim,
+                backbone_trainable=backbone_trainable,
+                in_channels=in_channels,
+                fix_bn=fix_bn,
+                base_model=_SyntheticBaseModel(in_channels),
+                pretrained=False,
+            )
+
+    monkeypatch.setattr(
+        vcl,
+        "build_medmnist",
+        lambda name, data_root="./data": (ds, ds, ds, y, 3, 4),
+    )
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", _PatchedEmbedder)
+
+    out_dir = tmp_path / "amp_cpu"
+    runner.main([
+        "--preset", "fixed",
+        "--dataset", "bloodmnist",
+        "--partition-mode", "iid_uniform",
+        "--num-clients", "2",
+        "--num-tasks", "2",
+        "--seeds", "42",
+        "--amp",
+        "--num-workers", "0",
+        "--debug",
+        "--no-resume",
+        "--output-dir", str(out_dir),
+    ])
+
+    seed_data = json.loads((out_dir / "seed_42.json").read_text(encoding="utf-8"))
+    assert seed_data["config"]["use_amp"] is True
+    assert seed_data["config"]["num_workers"] == 0
+
