@@ -204,8 +204,16 @@ def aggregate_seed_results(seed_results: Sequence[Dict[str, Any]]) -> Dict[str, 
     return {
         "seeds": [int(r["seed"]) for r in seed_results],
         "preset": seed_results[0]["preset"] if seed_results else None,
+        "dataset": _common_config_value(seed_results, "dataset"),
+        "debug": _common_config_value(seed_results, "debug"),
         "metrics": metrics_summary,
     }
+
+
+def _common_config_value(seed_results: Sequence[Dict[str, Any]], key: str) -> Any:
+    """Report the effective setting only if all saved seeds agree."""
+    values = {(result.get("config") or {}).get(key) for result in seed_results}
+    return values.pop() if len(values) == 1 else None
 
 
 def write_summary_files(output_dir: Path, summary: Dict[str, Any]) -> None:

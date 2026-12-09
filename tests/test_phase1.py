@@ -1,22 +1,40 @@
-"""CPU-only unit tests for VCL-FPFT Phase 1 fixes and runner (no network/MedMNIST)."""
+"""CPU-only tests for VCL-FPFT Phase 1 using synthetic data."""
 
 import csv
+import hashlib
 import json
+import math
+import os
+import pickle
+import re
+import subprocess
 import sys
 from pathlib import Path
 
+import medmnist
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+from PIL import Image
 from torch.utils.data import TensorDataset
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+RUNNER_PATH = "run_vcl_fpft.py"
+MANIFEST_PATH = "requirements-colab.txt"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import VCL_FPFT as vcl  # noqa: E402
 import run_vcl_fpft as runner  # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def limit_cpu_threads():
+    previous = torch.get_num_threads()
+    torch.set_num_threads(2)
+    yield
+    torch.set_num_threads(previous)
 
 
 class _SyntheticBaseModel(nn.Module):
@@ -191,14 +209,66 @@ def test_compute_cl_metrics_matches_section_4():
     assert metrics["avg_forgetting"] == pytest.approx(10.0)
 
 
-def test_class_il_mask_accepts_float16_logits():
-    logits = torch.tensor([[-3.0, 5.0, -2.0]], dtype=torch.float16)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_masked_logits_preserve_global_classes_and_train_with_finite_ce(dtype, monkeypatch):
+    allowed = [0, 3, 5]
+    excluded = [1, 2, 4]
+    logits = torch.tensor([
+        [-3, 100, 200, -1, 150, -2],
+        [-1, 200, 100, -2, 150, -3],
+        [-2, 150, 100, -3, 200, -1],
+    ], dtype=dtype)
+    masked = vcl.mask_logits_to_classes(logits, allowed)
 
-    masked = vcl.mask_logits_to_classes(logits, [0, 2])
+    assert (masked.shape, masked.dtype, masked.device) == (logits.shape, dtype, logits.device)
+    assert torch.equal(masked[:, allowed], logits[:, allowed])
+    assert torch.isneginf(masked[:, excluded]).all()
+    assert masked.argmax(dim=1).tolist() == [3, 0, 5]
 
-    assert masked.dtype == logits.dtype
-    assert torch.equal(masked[:, [0, 2]], logits[:, [0, 2]])
-    assert masked.argmax(dim=1).item() == 2
+    # Even the lowest finite logit of each dtype must outrank an excluded class.
+    extreme = logits.clone()
+    extreme[:, allowed] = torch.finfo(dtype).min
+    single = vcl.mask_logits_to_classes(extreme, [5])
+    assert torch.equal(single[:, 5], extreme[:, 5])
+    assert single.argmax(dim=1).tolist() == [5, 5, 5]
+    assert torch.equal(vcl.mask_logits_to_classes(logits, list(range(6))), logits)
+
+    # Feed masked logits into the real local training CE call. Keep optimizer
+    # parameters in FP32 and cast the output, as with mixed-precision training.
+    classifier = nn.Embedding.from_pretrained(logits.float(), freeze=False)
+    classifier.register_forward_hook(
+        lambda _, args, output: vcl.mask_logits_to_classes(output.to(dtype), allowed)
+    )
+    targets = torch.tensor([0, 3, 5])
+    batch = (torch.arange(3), targets)
+    loss_calls = []
+    cross_entropy = torch.nn.functional.cross_entropy
+
+    def record_cross_entropy(output, target):
+        assert output.dtype == dtype
+        assert torch.equal(target, targets)
+        loss = cross_entropy(output, target)
+        assert loss.isfinite()
+        loss_calls.append(loss.item())
+        return loss
+
+    monkeypatch.setattr(vcl.F, "cross_entropy", record_cross_entropy)
+    vcl.train_embedder_ce(nn.Identity(), classifier, [batch], [batch], epochs=1, device="cpu")
+
+    expected = cross_entropy(logits[:, allowed].float(), torch.tensor([0, 1, 2]))
+    assert len(loss_calls) == 2
+    assert loss_calls[0] == pytest.approx(expected.item(), rel=0.02)
+    grad = classifier.weight.grad
+    assert grad.isfinite().all()
+    assert torch.count_nonzero(grad[:, excluded]) == 0
+    assert torch.count_nonzero(grad[:, allowed]) > 0
+    print(f"mask dtype={dtype}, train CE={loss_calls[0]:.6f}, finite gradients")
+
+
+@pytest.mark.parametrize("class_ids", [[], [-1], [0, 6], [0, 1, 2, 3, 4, 5, 6]])
+def test_mask_rejects_invalid_class_ids(class_ids):
+    with pytest.raises(ValueError, match="class_ids"):
+        vcl.mask_logits_to_classes(torch.empty(0, 6), class_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -423,3 +493,226 @@ def test_amp_and_num_workers_cli_and_cpu_noop(tmp_path, monkeypatch):
     assert seed_data["config"]["use_amp"] is True
     assert seed_data["config"]["num_workers"] == 0
 
+
+def write_synthetic_medmnist(root, name, level=None):
+    info = medmnist.INFO[name]
+    rng = np.random.default_rng(99)
+    arrays = {}
+    n_samples = {}
+    for split, repeats in [("train", 8), ("val", 2), ("test", 2)]:
+        labels = np.repeat(np.arange(len(info["label"])), repeats).reshape(-1, 1)
+        rng.shuffle(labels)
+        shape = (len(labels), 28, 28)
+        if info["n_channels"] == 3:
+            shape += (3,)
+        images = rng.integers(0, 256, size=shape, dtype=np.uint8)
+        if level is not None:
+            images[:] = level
+        arrays[f"{split}_images"] = images
+        arrays[f"{split}_labels"] = labels
+        n_samples[split] = len(labels)
+    root.mkdir()
+    path = root / f"{name}.npz"
+    np.savez(path, **arrays)
+    # MedMNIST's real download method reuses local archives with a matching digest.
+    return {"MD5": hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest(),
+            "n_samples": n_samples}
+
+
+@pytest.mark.parametrize(("name", "level"), [("tissuemnist", 64), ("bloodmnist", (0, 128, 255))])
+def test_medmnist_transform_pickle_and_spawn_loader(tmp_path, monkeypatch, name, level):
+    data_root = tmp_path / "data"
+    metadata = write_synthetic_medmnist(data_root, name, level)
+    monkeypatch.setitem(medmnist.INFO, name, {**medmnist.INFO[name], **metadata})
+    train, val, _, _, _, _ = vcl.build_medmnist(name, str(data_root))
+    transform = pickle.loads(pickle.dumps(train.transform))
+    levels = torch.as_tensor(level, dtype=torch.float32).expand(3)
+    expected = (levels / 255 - 0.5) / 0.5
+    expected_image = expected[:, None, None].expand(3, 224, 224)
+
+    image = transform(Image.fromarray(train.imgs[0]))
+    assert image.dtype == torch.float32
+    torch.testing.assert_close(image, expected_image)
+    torch.testing.assert_close(train[0][0], expected_image)
+
+    for workers in (0, 2):
+        _, loader = vcl.make_client_loaders(
+            train, val, [0, 1], [0, 1], batch_size=2, num_workers=workers, pin_memory=False,
+        )
+        if workers:
+            loader.multiprocessing_context = "spawn"
+            loader.timeout = 60
+        batches = list(loader)
+        [(images, labels)] = batches
+        assert images.shape == (2, 3, 224, 224)
+        assert images.dtype == torch.float32
+        assert labels.flatten().tolist() == val.labels[:2, 0].tolist()
+        torch.testing.assert_close(images, expected_image.expand_as(images))
+        method = loader.multiprocessing_context.get_start_method() if workers else "in-process"
+        assert method == ("spawn" if workers else "in-process")
+        print(f"{name}: workers={loader.num_workers} method={method} batch_shape={tuple(images.shape)}")
+
+
+@pytest.mark.parametrize(("preset", "fixed"), [("original", False), ("fixed", True)])
+def test_real_cli_subprocess_with_bloodmnist_fixture(tmp_path, preset, fixed):
+    data_root = tmp_path / "data"
+    metadata = write_synthetic_medmnist(data_root, "bloodmnist")
+    # Only the fixture metadata and weight initialization differ from the real
+    # dataset/backbone wiring. Reject network access from the subprocess.
+    (tmp_path / "sitecustomize.py").write_text(
+        f"""
+import socket
+import torch
+import medmnist
+import torchvision.models
+
+def deny_network(*args, **kwargs):
+    raise AssertionError("Network access attempted in a synthetic fixture")
+
+def mobilenet_without_download(*, weights):
+    return original_mobilenet(weights=None)
+
+socket.create_connection = deny_network
+torch.set_num_threads(2)
+torch.cuda.is_available = lambda: False
+torch.backends.mps.is_available = lambda: False
+medmnist.INFO["bloodmnist"].update({metadata!r})
+original_mobilenet = torchvision.models.mobilenet_v2
+torchvision.models.mobilenet_v2 = mobilenet_without_download
+""",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / preset
+    assert not out_dir.exists()
+    command = [
+        sys.executable, RUNNER_PATH,
+        "--dataset", "bloodmnist", "--data-root", str(data_root),
+        "--preset", preset, "--seeds", "42", "--debug", "--no-resume",
+        "--num-clients", "2", "--num-tasks", "4", "--partition-mode", "dirichlet", "--alpha", "0.3",
+        "--epochs-emb", "1", "--head-epochs", "1", "--batch-size", "8",
+        "--output-dir", str(out_dir),
+    ]
+    # The debug cap is 100 for both presets. Use an explicit smaller fixed-run
+    # value to check the CLI override alongside the three effective preset flags.
+    if fixed:
+        command += ["--per-class-synth", "50"]
+    env = {**os.environ, "PYTHONPATH": str(tmp_path), "PYTHONNOUSERSITE": "1"}
+    result = subprocess.run(
+        command, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=180, check=False,
+    )
+    print(f"cwd={REPO_ROOT} command={subprocess.list2cmdline(command)} exit={result.returncode}")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Error in sitecustomize" not in result.stderr
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    seed = json.loads((out_dir / "seed_42.json").read_text(encoding="utf-8"))
+    assert summary.keys() == {"seeds", "preset", "dataset", "debug", "metrics"}
+    assert (summary["seeds"], summary["preset"], summary["dataset"], summary["debug"]) == (
+        [42], preset, "bloodmnist", True,
+    )
+    assert (seed["seed"], seed["preset"]) == (42, preset)
+    config = seed["config"]
+    assert (config["dataset"], config["seed"], config["preset"], config["debug"]) == (
+        "bloodmnist", 42, preset, True,
+    )
+    flags = {flag: config[flag] for flag in ("fix_bn", "fix_dirichlet", "kd_seen_only", "per_class_synth")}
+    assert flags == dict(fix_bn=fixed, fix_dirichlet=fixed, kd_seen_only=fixed,
+                         per_class_synth=50 if fixed else 100)
+    assert summary["metrics"].keys() == {
+        "one_shot_test_acc", "overall_test_acc", "class_il_avg_acc", "class_il_avg_forgetting",
+        "task_il_avg_acc", "task_il_avg_forgetting", "duration_sec",
+    }
+    for stats in summary["metrics"].values():
+        assert stats.keys() == {"mean", "std", "min", "max", "n_seeds"}
+        assert all(math.isfinite(value) for value in stats.values())
+        assert stats["n_seeds"] == 1
+    print(f"effective flags={flags} summary={json.dumps(summary, sort_keys=True)}")
+
+
+def test_colab_manifest_has_only_additive_requirements():
+    requirements = {}
+    for line in (REPO_ROOT / MANIFEST_PATH).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        requirement = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_.-]*)\s*>=\s*(\d+(?:\.\d+)+)", line)
+        assert requirement is not None, line
+        name, version = requirement.groups()
+        name = re.sub(r"[-_.]+", "-", name).lower()
+        assert name not in requirements, name
+        requirements[name] = version
+    assert requirements == {
+        "pyro-ppl": "1.9.1", "medmnist": "3.0.2", "scikit-learn": "1.5.0",
+        "tqdm": "4.66.0", "matplotlib": "3.8.0",
+    }
+
+
+def test_public_private_source_and_cli_equivalence(tmp_path):
+    public = REPO_ROOT if RUNNER_PATH == "run_vcl_fpft.py" else REPO_ROOT.parent / "one-shot-FL-VCL"
+    private = REPO_ROOT if RUNNER_PATH == "scripts/run_vcl_fpft.py" else REPO_ROOT.parent / "research-codebase"
+    if not public.is_dir() or not private.is_dir():
+        pytest.skip("Public and private VCL-FPFT checkouts are required for cross-repo verification")
+    assert (public / "requirements-colab.txt").read_bytes() == (private / "requirements.txt").read_bytes()
+    assert (public / "VCL_FPFT.py").read_bytes() == (private / "src/vcl_fpft/VCL_FPFT.py").read_bytes()
+    public_runner = (public / "run_vcl_fpft.py").read_bytes()
+    private_runner = (private / "scripts/run_vcl_fpft.py").read_bytes()
+    # The private runner only adds sys, resolves src relative to its own path,
+    # and imports the same entry points from the vcl_fpft package.
+    assert public_runner.count(b"import json\n") == 1
+    public_import = b"from VCL_FPFT import VCLConfig, main as run_single_vcl"
+    assert public_runner.count(public_import) == 1
+    assert private_runner == public_runner.replace(
+        b"import json\n", b"import json\nimport sys\n",
+    ).replace(
+        public_import,
+        b"sys.path.insert(0, str(Path(__file__).resolve().parents[1] / \"src\"))\n"
+        b"from vcl_fpft.VCL_FPFT import VCLConfig, main as run_single_vcl  # noqa: E402",
+    )
+
+    probe = """
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("runner", sys.argv[1])
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+parser = runner.build_parser()
+cases = [
+    [],
+    ["--preset", "original"],
+    ["--preset", "fixed"],
+    ["--preset", "original", "--amp", "--num-workers", "2", "--debug", "--fix-bn"],
+    ["--preset", "fixed", "--no-amp", "--num-workers", "0", "--no-kd-seen-only"],
+]
+configuration = [
+    [vars(args), runner.build_config_from_args(args).to_dict()]
+    for args in map(parser.parse_args, cases)
+]
+out_dir = Path(sys.argv[2])
+def fixture_result(cfg):
+    return {
+        "seed": cfg.seed, "preset": cfg.preset, "config": cfg.to_dict(),
+        "one_shot_test_acc": 1, "overall_test_acc": 2,
+        "class_il": {"avg_acc": 3, "avg_forgetting": 4},
+        "task_il": {"avg_acc": 5, "avg_forgetting": 6},
+    }
+runner.run_seeds(parser.parse_args(["--seeds", "42", "--output-dir", str(out_dir)]),
+                 runner_fn=fixture_result)
+summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+summary["metrics"]["duration_sec"] = sorted(summary["metrics"]["duration_sec"])
+print(json.dumps([configuration, summary]))
+"""
+    env = {key: value for key, value in os.environ.items() if key.upper() != "PYTHONPATH"}
+    observed = []
+    for root, script, out_dir in (
+        (public, "run_vcl_fpft.py", tmp_path / "public"),
+        (private, "scripts/run_vcl_fpft.py", tmp_path / "private"),
+    ):
+        result = subprocess.run(
+            [sys.executable, "-c", probe, script, str(out_dir)], cwd=root, env=env,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        observed.append(json.loads(result.stdout.splitlines()[-1]))
+    assert observed[0] == observed[1]

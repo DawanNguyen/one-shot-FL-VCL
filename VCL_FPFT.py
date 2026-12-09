@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - allows CPU-only unit tests without tor
 DATASET = "tissuemnist"
 NUM_CLIENTS = 5
 ALPHA = 0.6
-NUM_ROUNDS = 1 
+NUM_ROUNDS = 1
 
 SEED = 42
 DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
@@ -216,14 +216,18 @@ def cycle_loader(loader):
 
 
 def mask_logits_to_classes(logits: torch.Tensor, class_ids: List[int]) -> torch.Tensor:
-    """Mask logits outside class_ids before taking argmax."""
-    if logits.numel() == 0:
-        return logits
-    # Keep the upstream sentinel where representable. AMP logits can be float16.
-    mask_value = float("-inf") if logits.dtype == torch.float16 else -1e9
-    m = torch.full_like(logits, mask_value)
-    m[:, class_ids] = logits[:, class_ids]
-    return m
+    """Set excluded logits to -inf while preserving global class indices.
+
+    An empty selection or any ID outside [0, number of classes) raises ValueError.
+    """
+    if not class_ids:
+        raise ValueError("class_ids must contain at least one class")
+    if min(class_ids) < 0 or max(class_ids) >= logits.size(1):
+        raise ValueError("class_ids must be within the logits class range")
+
+    keep = torch.zeros(logits.size(1), dtype=torch.bool, device=logits.device)
+    keep[class_ids] = True
+    return logits.masked_fill(~keep, float("-inf"))
 
 
 def distill_kl(student_logits: torch.Tensor, teacher_logits: torch.Tensor, T: float) -> torch.Tensor:
@@ -269,10 +273,10 @@ def build_medmnist(name: str, data_root: str = "./data"):
     n_classes = len(info["label"])
     print(f"MedMNIST={name}, in_ch={n_channels}, num_classes={n_classes}")
 
-    to3 = T.Grayscale(num_output_channels=3) if n_channels == 1 else T.Lambda(lambda x: x)
+    channel_transforms = [T.Grayscale(num_output_channels=3)] if n_channels == 1 else []
 
     tr_transform = T.Compose([
-        to3,
+        *channel_transforms,
         T.ToTensor(),
         T.Resize((224, 224)),
         T.Normalize(mean=[0.5] * 3, std=[0.5] * 3),
@@ -562,7 +566,7 @@ class MobileNetAttentionEmbedder(nn.Module):
 #         z = self.fc(v)
 #         z = self.neck(z)
 #         return z
-        
+
 
 
 class CEClassifier(nn.Module):
@@ -1309,13 +1313,10 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
             y_train_all, cfg.num_clients, cfg.alpha,
             min_size=min_size, seed=cfg.seed, fix_dirichlet=cfg.fix_dirichlet
         )
-        get_tr_idx = lambda cid: tr_part.load_partition(cid)
     elif cfg.partition_mode == "iid_uniform":
         tr_part = IIDUniformPartitioner(num_samples=len(y_train_all), num_partitions=cfg.num_clients, seed=cfg.seed)
-        get_tr_idx = lambda cid: tr_part.load_partition(cid)
     elif cfg.partition_mode == "iid_stratified":
         tr_part = IIDStratifiedPartitioner(labels=y_train_all, num_partitions=cfg.num_clients, seed=cfg.seed)
-        get_tr_idx = lambda cid: tr_part.load_partition(cid)
     else:
         raise ValueError(f"Unknown PARTITION_MODE: {cfg.partition_mode}")
 
@@ -1327,7 +1328,7 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
     client_label_counts: List[np.ndarray] = []
 
     for cid in range(cfg.num_clients):
-        tr_idx = get_tr_idx(cid)
+        tr_idx = tr_part.load_partition(cid)
         va_idx = val_splits[cid].tolist()
         loader_tr, loader_va = make_client_loaders(
             train_ds, val_ds, tr_idx, va_idx,

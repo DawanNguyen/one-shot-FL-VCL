@@ -1,0 +1,7 @@
+# Additive dependencies for Google Colab.
+# torch and torchvision are intentionally omitted to preserve Colab's preinstalled CUDA builds.
+pyro-ppl>=1.9.1
+medmnist>=3.0.2
+scikit-learn>=1.5.0
+tqdm>=4.66.0
+matplotlib>=3.8.0
