@@ -216,10 +216,12 @@ def cycle_loader(loader):
 
 
 def mask_logits_to_classes(logits: torch.Tensor, class_ids: List[int]) -> torch.Tensor:
-    """Mask all non-class_ids logits to -inf so argmax is only over those classes."""
+    """Mask logits outside class_ids before taking argmax."""
     if logits.numel() == 0:
         return logits
-    m = torch.full_like(logits, -1e9)
+    # Keep the upstream sentinel where representable. AMP logits can be float16.
+    mask_value = float("-inf") if logits.dtype == torch.float16 else -1e9
+    m = torch.full_like(logits, mask_value)
     m[:, class_ids] = logits[:, class_ids]
     return m
 

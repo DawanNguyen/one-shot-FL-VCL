@@ -191,6 +191,16 @@ def test_compute_cl_metrics_matches_section_4():
     assert metrics["avg_forgetting"] == pytest.approx(10.0)
 
 
+def test_class_il_mask_accepts_float16_logits():
+    logits = torch.tensor([[-3.0, 5.0, -2.0]], dtype=torch.float16)
+
+    masked = vcl.mask_logits_to_classes(logits, [0, 2])
+
+    assert masked.dtype == logits.dtype
+    assert torch.equal(masked[:, [0, 2]], logits[:, [0, 2]])
+    assert masked.argmax(dim=1).item() == 2
+
+
 # ---------------------------------------------------------------------------
 # (d) KD-seen-only
 # ---------------------------------------------------------------------------
