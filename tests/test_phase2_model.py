@@ -602,3 +602,247 @@ def test_compile_option_defaults_serialization_and_resume(tmp_path):
         (tmp_path / "seed_42.json").write_text(json.dumps({"config": config}), encoding="utf-8")
         with pytest.raises(ValueError, match="resume config mismatch for compile_backbone"):
             runner.main(["--seeds", "42", "--compile-backbone", "--output-dir", str(tmp_path)])
+
+
+@pytest.fixture
+def tensorboard_recording(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    writers = []
+
+    class RecordingWriter:
+        def __init__(self, log_dir):
+            self.logdir = Path(log_dir)
+            self.logdir.mkdir(parents=True, exist_ok=True)
+            (self.logdir / "events.out.tfevents.current").write_text("current", encoding="utf-8")
+            self.scalars = {}
+            self.flushes = []
+            self.text = []
+            self.hparams = []
+            self.closed = False
+            writers.append(self)
+
+        def add_scalar(self, tag, value, step):
+            self.scalars.setdefault(tag, []).append((step, value))
+
+        def add_text(self, *args):
+            self.text.append(args)
+
+        def add_hparams(self, hparams, metrics, *, run_name):
+            self.hparams.append((hparams, metrics, run_name))
+
+        def flush(self):
+            self.flushes.append(sum(map(len, self.scalars.values())))
+
+        def close(self):
+            self.closed = True
+
+    module = SimpleNamespace(SummaryWriter=RecordingWriter)
+    monkeypatch.setitem(sys.modules, "torch.utils.tensorboard", module)
+    return module, writers
+
+
+@pytest.mark.parametrize("local_loss,fit_mode,fast_gpu,val_every,val_steps", [
+    ("ce", "moments_full", False, 2, [2, 3]),
+    ("vpnca", "vpnca_full", True, None, [3]),
+])
+def test_tensorboard_training_parity_and_logging_contract(
+    tmp_path, monkeypatch, tensorboard_recording, local_loss, fit_mode, fast_gpu, val_every, val_steps,
+):
+    class ToyImages(TensorDataset):
+        @property
+        def labels(self):
+            return self.tensors[1].numpy()
+
+    labels = torch.arange(48) % 4
+    dataset = ToyImages(torch.randn(48, 3, 4, 4), labels)
+    monkeypatch.setattr(vcl, "build_medmnist", lambda *_a, **_kw: (dataset, dataset, dataset, labels.numpy(), 3, 4))
+    models = []
+    original_head = vcl.make_head
+
+    def backbone(*_args, **_kwargs):
+        model = nn.Sequential(nn.Flatten(), nn.Linear(48, 4), nn.Dropout(.2))
+        models.append(model)
+        return model
+
+    def head(*args, **kwargs):
+        model = original_head(*args, **kwargs)
+        models.append(model)
+        return model
+
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", backbone)
+    monkeypatch.setattr(vcl, "make_head", head)
+    config = vcl.VCLConfig(
+        device="cpu", seed=7, num_clients=2, num_tasks=2, embed_dim=4, batch_size=8,
+        epochs_emb=3, head_epochs=2, per_class_synth=8, replay_per_old_class=8,
+        local_loss=local_loss, fit_mode=fit_mode, fast_gpu=fast_gpu, val_every=val_every,
+        vpnca_post_steps=2, quiet=True,
+    )
+    results, snapshots, rng = [], [], []
+    for logdir in (None, str(tmp_path)):
+        models.clear()
+        config.tb_logdir = logdir
+        results.append(vcl.main(config))
+        snapshots.append([{key: value.numpy().tobytes() for key, value in model.state_dict().items()}
+                          for model in models])
+        rng.append(torch.random.get_rng_state())
+
+    baseline, logged = results
+    assert json.dumps(baseline, sort_keys=True) == json.dumps(logged, sort_keys=True)
+    assert snapshots[0] and snapshots[0] == snapshots[1]
+    assert torch.equal(*rng)
+    writer, = tensorboard_recording[1]
+    assert writer.logdir == tmp_path / "seed_7"
+    assert writer.closed
+    assert writer.text == [("config/json", json.dumps(config.to_dict(), indent=2, sort_keys=True), 0)]
+    expected_steps = {
+        "oneshot/head_loss": [1, 2],
+        "oneshot/test_acc": [0],
+        "oneshot/test_loss": [0],
+    }
+    for client in range(2):
+        expected_steps[f"local/client_{client}/train_loss"] = [1, 2, 3]
+        expected_steps[f"local/client_{client}/val_loss"] = val_steps
+    assert writer.scalars["oneshot/test_acc"] == [(0, logged["one_shot_test_acc"])]
+    assert writer.scalars["oneshot/test_loss"] == [(0, logged["one_shot_test_loss"])]
+    final_metrics = {"overall_test_acc": logged["overall_test_acc"]}
+    for mode in ("class_il", "task_il"):
+        matrix = logged[f"{mode}_acc_matrix"]
+        for task in range(2):
+            tag = f"cl/{mode}_task_{task}_acc"
+            expected_steps[tag] = list(range(task, 2))
+            assert writer.scalars[tag] == [(step, matrix[step][task]) for step in range(task, 2)]
+        mean_tag = f"cl/{mode}_seen_mean_acc"
+        expected_steps[mean_tag] = [0, 1]
+        assert [value for _, value in writer.scalars[mean_tag]] == pytest.approx(
+            [np.mean(row[:step + 1]) for step, row in enumerate(matrix)]
+        )
+        for metric in ("avg_acc", "avg_forgetting"):
+            final_metrics[f"{mode}_{metric}"] = logged[mode][metric]
+    for metric, value in final_metrics.items():
+        tag = f"summary/{metric}"
+        expected_steps[tag] = [1]
+        assert writer.scalars[tag] == [(1, value)]
+    assert {tag: [step for step, _ in series] for tag, series in writer.scalars.items()} == expected_steps
+    total = 0
+    flushed = []
+    for epoch in [1, 2, 3] * 2:
+        total += 1 + (epoch in val_steps)
+        flushed.append(total)
+    assert writer.flushes == [*flushed, total + 1, total + 2, total + 8, total + 14]
+    (hparams, metrics, run_name), = writer.hparams
+    assert run_name == "." and hparams["seed"] == 7
+    assert all(type(value) in (str, bool, int, float) for value in hparams.values())
+    assert metrics == {f"hparam/{metric}": value for metric, value in final_metrics.items()}
+
+
+def test_tensorboard_cli_resume_and_event_cleanup(tmp_path, tensorboard_recording):
+    output = tmp_path / "results"
+    logdir = tmp_path / "logs"
+    seed_dir = logdir / "seed_42"
+    seed_dir.mkdir(parents=True)
+    stale = seed_dir / "events.out.tfevents.old"
+    stale.write_text("old", encoding="utf-8")
+    unrelated = seed_dir / "keep.txt"
+    unrelated.write_text("unrelated", encoding="utf-8")
+    other_seed = logdir / "seed_43"
+    other_seed.mkdir()
+    other_event = other_seed / stale.name
+    other_event.write_text("other seed", encoding="utf-8")
+    cli = ["--quiet", "--seeds", "42", "--output-dir", str(output)]
+    enabled = [*cli, "--tb-logdir", str(logdir)]
+    parser = build_parser()
+    assert build_config_from_args(parser.parse_args(cli)).tb_logdir is None
+    assert build_config_from_args(parser.parse_args(enabled)).tb_logdir == str(logdir)
+
+    def training(cfg):
+        return {"seed": cfg.seed, "preset": cfg.preset, "config": cfg.to_dict()}
+
+    runner.run_seeds(parser.parse_args(cli), runner_fn=training)
+    seed_json = output / "seed_42.json"
+    before = seed_json.read_bytes(), seed_json.stat().st_mtime_ns, stale.stat().st_mtime_ns
+    runner.run_seeds(parser.parse_args(enabled), runner_fn=lambda _cfg: pytest.fail("unexpected training"))
+    assert (seed_json.read_bytes(), seed_json.stat().st_mtime_ns, stale.stat().st_mtime_ns) == before
+    assert not tensorboard_recording[1]
+
+    runner.run_seeds(parser.parse_args([*enabled, "--no-resume"]), runner_fn=training)
+    writer, = tensorboard_recording[1]
+    assert writer.closed and not stale.exists()
+    assert unrelated.read_text(encoding="utf-8") == "unrelated"
+    assert other_event.read_text(encoding="utf-8") == "other seed"
+    saved = json.loads(seed_json.read_bytes())
+    assert "tb_logdir" not in saved["config"]
+    assert writer.scalars == {"system/seed_duration_sec": [(0, saved["duration_sec"])]}
+    current = seed_dir / "events.out.tfevents.current"
+    before = seed_json.read_bytes(), seed_json.stat().st_mtime_ns, current.stat().st_mtime_ns
+    runner.run_seeds(parser.parse_args(cli), runner_fn=lambda _cfg: pytest.fail("unexpected training"))
+    assert (seed_json.read_bytes(), seed_json.stat().st_mtime_ns, current.stat().st_mtime_ns) == before
+
+
+def test_tensorboard_import_and_writer_failures(tmp_path, monkeypatch, tensorboard_recording):
+    import sys
+
+    module, writers = tensorboard_recording
+    cfg = vcl.VCLConfig(device="cpu")
+    seed_dir = tmp_path / "seed_42"
+    seed_dir.mkdir()
+    stale = seed_dir / "events.out.tfevents.old"
+    stale.write_text("old", encoding="utf-8")
+
+    with monkeypatch.context() as missing:
+        missing.setitem(sys.modules, "torch.utils.tensorboard", None)
+        with vcl.tensorboard_writer(cfg) as writer:
+            assert writer is None
+        cfg.tb_logdir = str(tmp_path)
+        with pytest.raises(ImportError, match="pip install tensorboard"), vcl.tensorboard_writer(cfg):
+            pytest.fail("missing TensorBoard was accepted")
+    assert stale.read_text(encoding="utf-8") == "old"
+
+    def fail_init(**_kwargs):
+        raise OSError("writer setup failed")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(module, "SummaryWriter", fail_init)
+        with pytest.raises(OSError, match="writer setup failed"), vcl.tensorboard_writer(cfg):
+            pytest.fail("broken writer was accepted")
+    assert stale.read_text(encoding="utf-8") == "old"
+
+    with pytest.raises(RuntimeError, match="training failed"), vcl.tensorboard_writer(cfg):
+        raise RuntimeError("training failed")
+    writer, = writers
+    assert writer.closed and not stale.exists()
+
+
+def test_tensorboard_cli_cuda_peak_memory(tmp_path, monkeypatch, tensorboard_recording):
+    calls = []
+
+    def reset(device):
+        calls.append(("reset", device))
+
+    def allocated(device):
+        calls.append(("allocated", device))
+        return 34 * 1024**2
+
+    def training(cfg):
+        calls.append(("train", cfg.device))
+        return {"seed": cfg.seed, "preset": cfg.preset, "config": cfg.to_dict()}
+
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", allocated)
+    build_config = runner.build_config_from_args
+
+    def cuda_config(args, seed):
+        cfg = build_config(args, seed=seed)
+        cfg.device = "cuda"
+        return cfg
+
+    monkeypatch.setattr(runner, "build_config_from_args", cuda_config)
+    args = build_parser().parse_args([
+        "--quiet", "--seeds", "42", "--output-dir", str(tmp_path / "output"),
+        "--tb-logdir", str(tmp_path / "logs"),
+    ])
+    runner.run_seeds(args, runner_fn=training)
+    writer, = tensorboard_recording[1]
+    assert calls == [("reset", "cuda"), ("train", "cuda"), ("allocated", "cuda")]
+    assert writer.scalars["system/peak_vram_mb"] == [(0, 34)]

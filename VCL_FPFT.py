@@ -5,6 +5,7 @@ import random
 import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -162,6 +163,7 @@ class VCLConfig:
     vpnca_scale: float = 1.0
     vpnca_post_steps: int = 200
     vpnca_post_lr: float = 0.01
+    tb_logdir: str | None = None
 
     @classmethod
     def from_preset(cls, preset: str, **overrides: Any) -> "VCLConfig":
@@ -222,8 +224,33 @@ class VCLConfig:
             print(*args)
 
     def to_dict(self) -> dict[str, Any]:
-        return {**asdict(self), "vpnca_prior_std": self.resolved_vpnca_prior_std,
+        config = asdict(self)
+        del config["tb_logdir"]
+        return {**config, "vpnca_prior_std": self.resolved_vpnca_prior_std,
                 "val_every": self.resolved_val_every}
+
+
+@contextmanager
+def tensorboard_writer(cfg: VCLConfig):
+    if cfg.tb_logdir is None:
+        yield None
+        return
+
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError as error:
+        raise ImportError("TensorBoard logging requires tensorboard. Run pip install tensorboard.") from error
+
+    logdir = Path(cfg.tb_logdir) / f"seed_{cfg.seed}"
+    stale_events = tuple(path for path in logdir.glob("events.out.tfevents.*") if path.is_file())
+    writer = SummaryWriter(log_dir=str(logdir))
+    try:
+        writer.add_text("config/json", json.dumps(cfg.to_dict(), indent=2, sort_keys=True), 0)
+        for path in stale_events:
+            path.unlink(missing_ok=True)
+        yield writer
+    finally:
+        writer.close()
 
 
 # =========================================================
@@ -904,20 +931,20 @@ def make_client_loaders(
 def train_embedder_ce(
     backbone, clf, train_loader, val_loader, epochs=EPOCHS_EMB, lr=LR_EMB,
     device=DEVICE, use_amp=False, *, fast_gpu=False, val_every=None, quiet=False,
-    epoch_callback=None, training_forward=None,
+    epoch_callback=None, training_forward=None, metrics_callback=None,
 ):
     def cross_entropy(z, y):
         return F.cross_entropy(clf(z), y)
 
     _train_embedder(backbone, clf, train_loader, val_loader, cross_entropy, cross_entropy,
                     epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback,
-                    training_forward=training_forward)
+                    training_forward=training_forward, metrics_callback=metrics_callback)
 
 
 def train_embedder_vpnca(
     backbone, vpnca, train_loader, val_loader, present_classes, num_client_samples,
     epochs=EPOCHS_EMB, lr=LR_EMB, device=DEVICE, use_amp=False, *, fast_gpu=False,
-    val_every=None, quiet=False, epoch_callback=None, training_forward=None,
+    val_every=None, quiet=False, epoch_callback=None, training_forward=None, metrics_callback=None,
 ):
     present_classes = torch.as_tensor(present_classes, dtype=torch.long, device=device)
 
@@ -926,12 +953,12 @@ def train_embedder_vpnca(
 
     _train_embedder(backbone, vpnca, train_loader, val_loader, proxy_loss, vpnca.eval_loss,
                     epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback,
-                    clip=True, training_forward=training_forward)
+                    clip=True, training_forward=training_forward, metrics_callback=metrics_callback)
 
 
 def _train_embedder(backbone, classifier, train_loader, val_loader, train_loss, val_loss,
                     epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback,
-                    *, clip=False, training_forward=None):
+                    *, clip=False, training_forward=None, metrics_callback=None):
     backbone.to(device)
     classifier.to(device)
     forward = backbone if training_forward is None else training_forward
@@ -985,6 +1012,8 @@ def _train_embedder(backbone, classifier, train_loader, val_loader, train_loss, 
             epoch_callback(epoch, average)
 
         if epoch != epochs and (interval == 0 or epoch % interval):
+            if metrics_callback:
+                metrics_callback(epoch, average, None)
             continue
         backbone.eval()
         classifier.eval()
@@ -1000,10 +1029,12 @@ def _train_embedder(backbone, classifier, train_loader, val_loader, train_loss, 
                     loss = val_loss(backbone(x), y)
                 total += (loss if fast_gpu else loss.item()) * y.numel()
                 count += y.numel()
-        average = _epoch_loss(total, count, f"{mode} validation epoch {epoch}")
+        val_average = _epoch_loss(total, count, f"{mode} validation epoch {epoch}")
         if not quiet:
-            print(f"[Local {label}val] ep={epoch} val_loss={average:.4f}")
-        best_val = min(best_val, average)
+            print(f"[Local {label}val] ep={epoch} val_loss={val_average:.4f}")
+        best_val = min(best_val, val_average)
+        if metrics_callback:
+            metrics_callback(epoch, average, val_average)
     if not quiet and not clip:
         print(f"Best local val_loss={best_val:.4f}")
 
@@ -1335,7 +1366,7 @@ def run_continual_shared_head(
     num_classes: int,
     client_gauss: list[tuple[torch.Tensor, torch.Tensor]],
     cfg: VCLConfig | None = None,
-    *, test_loader=None,
+    *, test_loader=None, writer=None,
 ) -> dict[str, Any] | None:
     if cfg is None:
         cfg = VCLConfig.from_preset("original")
@@ -1487,6 +1518,14 @@ def run_continual_shared_head(
             task_il_acc_matrix[task_id, k] = acc_til
             cfg.info(f"[Task {task_id}] TEST acc on Task {k}: Class-IL={acc_cil:.2f}% | Task-IL={acc_til:.2f}%")
 
+        if writer is not None:
+            for mode, matrix in (("class_il", class_il_acc_matrix), ("task_il", task_il_acc_matrix)):
+                seen = matrix[task_id, :task_id + 1]
+                for k, acc in enumerate(seen):
+                    writer.add_scalar(f"cl/{mode}_task_{k}_acc", float(acc), task_id)
+                writer.add_scalar(f"cl/{mode}_seen_mean_acc", float(seen.mean()), task_id)
+            writer.flush()
+
     # =========================================================
     # FINAL TEST (overall accuracy)
     # =========================================================
@@ -1589,22 +1628,23 @@ def _configure_fast_cuda():
     torch.backends.cuda.matmul.allow_tf32 = True
 
 
-def main(cfg: VCLConfig | None = None) -> dict[str, Any]:
+def main(cfg: VCLConfig | None = None, *, writer=None) -> dict[str, Any]:
     if cfg is None:
         cfg = VCLConfig.from_preset("original")
 
-    if not cfg.fast_gpu or torch.device(cfg.device).type != "cuda":
-        return _run(cfg)
-    benchmark = torch.backends.cudnn.benchmark
-    cudnn_tf32 = torch.backends.cudnn.allow_tf32
-    precision = torch.get_float32_matmul_precision()
-    try:
-        _configure_fast_cuda()
-        return _run(cfg)
-    finally:
-        torch.backends.cudnn.benchmark = benchmark
-        torch.backends.cudnn.allow_tf32 = cudnn_tf32
-        torch.set_float32_matmul_precision(precision)
+    with (tensorboard_writer(cfg) if writer is None else nullcontext(writer)) as active_writer:
+        if not cfg.fast_gpu or torch.device(cfg.device).type != "cuda":
+            return _run(cfg, writer=active_writer)
+        benchmark = torch.backends.cudnn.benchmark
+        cudnn_tf32 = torch.backends.cudnn.allow_tf32
+        precision = torch.get_float32_matmul_precision()
+        try:
+            _configure_fast_cuda()
+            return _run(cfg, writer=active_writer)
+        finally:
+            torch.backends.cudnn.benchmark = benchmark
+            torch.backends.cudnn.allow_tf32 = cudnn_tf32
+            torch.set_float32_matmul_precision(precision)
 
 
 def _backbone_snapshot(backbone):
@@ -1613,7 +1653,7 @@ def _backbone_snapshot(backbone):
 
 def _train_client_backbones(
     cfg, make_backbone, new_backbone, train_loaders, val_loaders, label_counts,
-    num_classes, vpnca_options,
+    num_classes, vpnca_options, *, writer=None,
 ):
     if cfg.local_loss not in ("ce", "vpnca"):
         raise ValueError("local_loss must be 'ce' or 'vpnca'")
@@ -1639,6 +1679,12 @@ def _train_client_backbones(
         cfg.progress("client_epoch", client=client + 1, num_clients=cfg.num_clients,
                      epoch=epoch, epochs=cfg.epochs_emb, loss=loss)
 
+    def log_epoch(client, epoch, train_loss, val_loss):
+        writer.add_scalar(f"local/client_{client}/train_loss", train_loss, epoch)
+        if val_loss is not None:
+            writer.add_scalar(f"local/client_{client}/val_loss", val_loss, epoch)
+        writer.flush()
+
     training_options = {"epochs": cfg.epochs_emb, "lr": cfg.lr_emb, "device": cfg.device,
                         "use_amp": cfg.use_amp, "fast_gpu": cfg.fast_gpu,
                         "val_every": cfg.val_every, "quiet": cfg.quiet}
@@ -1654,6 +1700,8 @@ def _train_client_backbones(
             "training_forward": training_forward,
             "epoch_callback": lambda epoch, loss, client=cid: report_epoch(client, epoch, loss),
         }
+        if writer is not None:
+            options["metrics_callback"] = lambda epoch, train, val, client=cid: log_epoch(client, epoch, train, val)
         if cfg.local_loss == "ce":
             cfg.info(f"\n--- Client {cid} (CE) ---")
             train_embedder_ce(backbone, classifiers[cid], train_loaders[cid], val_loaders[cid], **options)
@@ -1683,7 +1731,7 @@ def _load_fedavg(backbone, states, device):
     backbone.load_state_dict(average)
 
 
-def _run(cfg: VCLConfig) -> dict[str, Any]:
+def _run(cfg: VCLConfig, *, writer=None) -> dict[str, Any]:
     set_seed(cfg.seed)
     device = cfg.device
     pin_memory = torch.device(device).type == "cuda"
@@ -1786,7 +1834,7 @@ def _run(cfg: VCLConfig) -> dict[str, Any]:
     }
     states = _train_client_backbones(
         cfg, make_backbone, new_backbone, client_tr_loaders, client_va_loaders,
-        client_label_counts, num_classes, vpnca_options,
+        client_label_counts, num_classes, vpnca_options, writer=writer,
     )
 
     emit_progress(cfg.progress_events, "fedavg")
@@ -1896,6 +1944,9 @@ def _run(cfg: VCLConfig) -> dict[str, Any]:
                 if not cfg.fast_gpu:
                     pbar.set_postfix(avg_loss=f"{run_loss / total:.4f}", acc=f"{100 * correct / total:.2f}%")
         average = _epoch_loss(run_loss, total, f"one-shot head epoch {ep}")
+        if writer is not None:
+            writer.add_scalar("oneshot/head_loss", average, ep)
+            writer.flush()
         if not cfg.quiet:
             cfg.info(f"[Head(SYN) ep={ep:02d}] loss={average:.4f} acc={100 * int(correct) / max(1, total):.2f}%")
         if ep == 1 or ep % 10 == 0 or ep == cfg.head_epochs:
@@ -1927,6 +1978,9 @@ def _run(cfg: VCLConfig) -> dict[str, Any]:
     one_shot_test_acc = 100.0 * cor / max(1, tot)
     one_shot_test_loss = run / max(1, tot)
     cfg.info(f"[One-shot Head EVAL] test_loss={one_shot_test_loss:.4f} test_acc={one_shot_test_acc:.2f}%")
+    if writer is not None:
+        writer.add_scalar("oneshot/test_acc", one_shot_test_acc, 0)
+        writer.add_scalar("oneshot/test_loss", one_shot_test_loss, 0)
 
     # ---- Continual learning evaluation ----
     cl_result = run_continual_shared_head(
@@ -1939,7 +1993,25 @@ def _run(cfg: VCLConfig) -> dict[str, Any]:
         client_gauss=client_gauss,
         cfg=cfg,
         test_loader=test_loader,
+        writer=writer,
     )
+
+    overall = cl_result["overall_test_acc"] if cl_result else one_shot_test_acc
+    if writer is not None:
+        final_metrics = {"overall_test_acc": overall}
+        final_step = cfg.num_tasks - 1
+        if cl_result is not None:
+            final_step = len(cl_result["task_splits"]) - 1
+            for mode in ("class_il", "task_il"):
+                for metric in ("avg_acc", "avg_forgetting"):
+                    final_metrics[f"{mode}_{metric}"] = cl_result[mode][metric]
+        for metric, value in final_metrics.items():
+            writer.add_scalar(f"summary/{metric}", value, final_step)
+        writer.add_hparams(
+            {key: value for key, value in cfg.to_dict().items() if isinstance(value, (bool, int, float, str))},
+            {f"hparam/{key}": value for key, value in final_metrics.items()},
+            run_name=".",
+        )
 
     cfg.info("Federated one-shot + continual evaluation done.")
     return {
@@ -1949,7 +2021,7 @@ def _run(cfg: VCLConfig) -> dict[str, Any]:
         "client_kl": client_kl,
         "one_shot_test_loss": float(one_shot_test_loss),
         "one_shot_test_acc": float(one_shot_test_acc),
-        "overall_test_acc": cl_result["overall_test_acc"] if cl_result else float(one_shot_test_acc),
+        "overall_test_acc": overall,
         "class_il": cl_result["class_il"] if cl_result else None,
         "task_il": cl_result["task_il"] if cl_result else None,
         "class_il_acc_matrix": cl_result["class_il_acc_matrix"] if cl_result else None,

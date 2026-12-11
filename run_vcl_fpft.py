@@ -5,17 +5,21 @@ import csv
 import json
 import time
 from collections.abc import Callable, Sequence
+from importlib import import_module
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
+import torch
 
 # Keep the Phase 1 cross-checkout entry-point import format.
 # ruff: noqa: RUF100
 # isort: off
 from VCL_FPFT import VCLConfig, main as run_single_vcl
 # isort: on
+
+tensorboard_writer = import_module(VCLConfig.__module__).tensorboard_writer
 
 DEFAULT_SEEDS = [42, 43, 44, 45, 46]
 
@@ -66,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     for option in ("fast-gpu", "compile-backbone", "quiet", "progress-events"):
         parser.add_argument(f"--{option}", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--val-every", type=_nonnegative_int, default=None)
+    parser.add_argument("--tb-logdir", default=None, help="Optional TensorBoard event directory.")
 
     # Phase 1 fix overrides (None means inherit from preset)
     parser.add_argument(
@@ -167,6 +172,7 @@ def build_config_from_args(args: argparse.Namespace, seed: int | None = None) ->
         "quiet": args.quiet,
         "progress_events": args.progress_events,
         "val_every": args.val_every,
+        "tb_logdir": args.tb_logdir,
     }
     if seed is not None:
         overrides["seed"] = int(seed)
@@ -280,7 +286,7 @@ def write_summary_files(output_dir: Path, summary: dict[str, Any]) -> None:
 
 def run_seeds(
     args: argparse.Namespace,
-    runner_fn: Callable[[VCLConfig], dict[str, Any]] = run_single_vcl,
+    runner_fn: Callable[[VCLConfig], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -305,9 +311,17 @@ def run_seeds(
             event = "seed_skipped"
         else:
             cfg.progress("seed_start", seed=seed)
-            t0 = time.perf_counter()
-            result = runner_fn(cfg)
-            result["duration_sec"] = round(time.perf_counter() - t0, 3)
+            with tensorboard_writer(cfg) as writer:
+                track_cuda_peak = writer is not None and torch.device(cfg.device).type == "cuda"
+                if track_cuda_peak:
+                    torch.cuda.reset_peak_memory_stats(cfg.device)
+                t0 = time.perf_counter()
+                result = run_single_vcl(cfg, writer=writer) if runner_fn is None else runner_fn(cfg)
+                result["duration_sec"] = round(time.perf_counter() - t0, 3)
+                if writer is not None:
+                    writer.add_scalar("system/seed_duration_sec", result["duration_sec"], 0)
+                if track_cuda_peak:
+                    writer.add_scalar("system/peak_vram_mb", torch.cuda.max_memory_allocated(cfg.device) / 1024**2, 0)
             write_json_atomic(seed_json, result)
             write_seed_csv(seed_csv, result)
             event = "seed_done"
