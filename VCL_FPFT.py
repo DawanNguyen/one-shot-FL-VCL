@@ -1,3 +1,4 @@
+import math
 import os
 import random
 import sys
@@ -48,7 +49,7 @@ PARTITION_MODE = "iid_uniform" # {"iid_uniform", "iid_stratified", "dirichlet"}
 PRINT_KL = True
 
 # Gaussian modelling mode
-FIT_MODE = "moments_full"  # "vi_diag" or "moments_full"
+FIT_MODE = "moments_full"
 
 # Pyro VI
 NUM_SVI_STEPS = 800
@@ -146,6 +147,14 @@ class VCLConfig:
     kd_seen_only: bool = True
     use_amp: bool = False
     debug: bool = False
+    local_loss: str = "ce"
+    vpnca_mc_samples: int = 5
+    vpnca_prior_std: Optional[float] = None
+    vpnca_init_sigma: float = 0.05
+    vpnca_kl_weight: float = 1.0
+    vpnca_scale: float = 1.0
+    vpnca_post_steps: int = 200
+    vpnca_post_lr: float = 0.01
 
     @classmethod
     def from_preset(cls, preset: str, **overrides: Any) -> "VCLConfig":
@@ -179,13 +188,20 @@ class VCLConfig:
             base.epochs_emb = min(base.epochs_emb, 2)
             base.head_epochs = min(base.head_epochs, 2)
             base.num_svi_steps = min(base.num_svi_steps, 20)
+            base.vpnca_post_steps = min(base.vpnca_post_steps, 10)
             base.per_class_synth = min(base.per_class_synth, 100)
             base.replay_per_old_class = min(base.replay_per_old_class, 100)
 
         return base
 
+    @property
+    def resolved_vpnca_prior_std(self) -> float:
+        if self.vpnca_prior_std is None:
+            return 1 / math.sqrt(self.embed_dim)
+        return float(self.vpnca_prior_std)
+
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return {**asdict(self), "vpnca_prior_std": self.resolved_vpnca_prior_std}
 
 
 # =========================================================
@@ -582,6 +598,99 @@ class CEClassifier(nn.Module):
 # =========================================================
 # Heads (server)
 # =========================================================
+class VariationalProxyNCA(nn.Module):
+    """Cosine classifier with a full-covariance Gaussian proxy per class."""
+    def __init__(
+        self, num_classes: int, embed_dim: int, mc_samples: int = 5,
+        prior_std: Optional[float] = None, init_sigma: float = 0.05,
+        kl_weight: float = 1.0, scale: float = 1.0, min_diag: float = 1e-4,
+    ):
+        super().__init__()
+        if num_classes < 1 or embed_dim < 1 or mc_samples < 1:
+            raise ValueError("num_classes, embed_dim and mc_samples must be positive")
+        if not math.isfinite(init_sigma) or not 0 < min_diag < init_sigma:
+            raise ValueError("init_sigma must be finite and greater than positive min_diag")
+        self.prior_std = 1 / math.sqrt(embed_dim) if prior_std is None else float(prior_std)
+        if not math.isfinite(self.prior_std) or self.prior_std <= 0:
+            raise ValueError("prior_std must be finite and positive")
+        if not math.isfinite(kl_weight) or kl_weight < 0:
+            raise ValueError("kl_weight must be finite and nonnegative")
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError("scale must be finite and positive")
+
+        self.embed_dim = embed_dim
+        self.mc_samples = mc_samples
+        self.kl_weight = kl_weight
+        self.scale = scale
+        self.min_diag = min_diag
+        bound = 1 / math.sqrt(embed_dim)
+        self.mu = nn.Parameter(
+            torch.empty(num_classes, embed_dim, dtype=torch.float32).uniform_(-bound, bound)
+        )
+        self.raw_tril = nn.Parameter(
+            torch.zeros(num_classes, embed_dim, embed_dim, dtype=torch.float32)
+        )
+        # Stable inverse softplus of the diagonal before adding its floor.
+        delta = init_sigma - min_diag
+        raw_init = delta + math.log(-math.expm1(-delta))
+        self.raw_diag = nn.Parameter(
+            torch.full((num_classes, embed_dim), raw_init, dtype=torch.float32)
+        )
+
+    def scale_tril(self) -> torch.Tensor:
+        with torch.autocast(self.mu.device.type, enabled=False):
+            diag = F.softplus(self.raw_diag.float()) + self.min_diag
+            return self.raw_tril.float().tril(-1) + torch.diag_embed(diag)
+
+    def _class_ids(self, present_classes) -> torch.Tensor:
+        return torch.as_tensor(present_classes, dtype=torch.long, device=self.mu.device)
+
+    def _kl(self, mu: torch.Tensor, L: torch.Tensor) -> torch.Tensor:
+        trace_and_mean = (L.square().sum(dim=(-2, -1)) + mu.square().sum(dim=-1))
+        log_diag = L.diagonal(dim1=-2, dim2=-1).log().sum(dim=-1)
+        offset = 2 * self.embed_dim * math.log(self.prior_std) - self.embed_dim
+        return (0.5 * (trace_and_mean / self.prior_std**2 + offset - 2 * log_diag)).sum()
+
+    def kl_divergence(self, present_classes) -> torch.Tensor:
+        with torch.autocast(self.mu.device.type, enabled=False):
+            classes = self._class_ids(present_classes)
+            return self._kl(self.mu.float()[classes], self.scale_tril()[classes])
+
+    def forward(self, z, y, present_classes, num_client_samples):
+        with torch.autocast(z.device.type, enabled=False):
+            z_hat = F.normalize(z.float(), dim=-1)
+            mu, L = self.mu.float(), self.scale_tril()
+            eps = torch.randn(
+                (self.mc_samples, *mu.shape), device=mu.device, dtype=torch.float32
+            )
+            sampled_mu = mu + torch.einsum("cij,scj->sci", L, eps)
+            mu_hat = F.normalize(sampled_mu, dim=-1)
+            logits = self.scale * torch.einsum("bd,scd->sbc", z_hat, mu_hat)
+            targets = y.reshape(-1).repeat(self.mc_samples)
+            nll = F.cross_entropy(logits.flatten(0, 1), targets)
+            classes = self._class_ids(present_classes)
+            return nll + self.kl_weight / max(1, num_client_samples) * self._kl(
+                mu[classes], L[classes]
+            )
+
+    def eval_loss(self, z, y):
+        with torch.autocast(z.device.type, enabled=False):
+            logits = self.scale * (
+                F.normalize(z.float(), dim=-1) @ F.normalize(self.mu.float(), dim=-1).T
+            )
+            return F.cross_entropy(logits, y.reshape(-1))
+
+    @torch.no_grad()
+    def export_gaussians(self, present_classes) -> Tuple[torch.Tensor, torch.Tensor]:
+        classes = self._class_ids(present_classes)
+        L = self.scale_tril()
+        means = torch.zeros_like(self.mu, dtype=torch.float32)
+        cholesky = torch.zeros_like(L)
+        means[classes] = self.mu.float()[classes]
+        cholesky[classes] = L[classes]
+        return means.cpu(), cholesky.cpu()
+
+
 class CosineHead(nn.Module):
     def __init__(self, dim, num_classes, s=COS_S, bias=HEAD_BIAS):
         super().__init__()
@@ -731,6 +840,62 @@ def train_embedder_ce(
     print(f"Best local val_loss={best_val:.4f}")
 
 
+def train_embedder_vpnca(
+    backbone, vpnca, train_loader, val_loader, present_classes, num_client_samples,
+    epochs=EPOCHS_EMB, lr=LR_EMB, device=DEVICE, use_amp=False,
+):
+    backbone.to(device)
+    vpnca.to(device)
+    present_classes = torch.as_tensor(present_classes, dtype=torch.long, device=device)
+    amp_enabled = bool(use_amp and torch.device(device).type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+    params = list(backbone.parameters()) + list(vpnca.parameters())
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
+
+    for epoch in range(1, epochs + 1):
+        # MobileNetAttentionEmbedder.train() keeps BatchNorm2d in eval with fix_bn.
+        backbone.train()
+        vpnca.train()
+        total_loss, count = 0.0, 0
+        for x, y in tqdm(train_loader, desc=f"Train VPNCA ep={epoch}", ncols=0, leave=False):
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True).view(-1).long()
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                z = backbone(x)
+            loss = vpnca(z, y, present_classes, num_client_samples)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"Nonfinite VPNCA loss in epoch {epoch}")
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            # GradScaler tracks AMP overflow during unscale_. Skip a nonfinite norm.
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                params, max_norm=5.0, error_if_nonfinite=not amp_enabled,
+            )
+            if not amp_enabled or torch.isfinite(grad_norm):
+                scaler.step(optimizer)
+            scaler.update()
+            total_loss += loss.item() * y.numel()
+            count += y.numel()
+        print(f"[Local VPNCA train] ep={epoch} loss={total_loss / max(1, count):.4f}")
+
+        backbone.eval()
+        vpnca.eval()
+        total_loss, count = 0.0, 0
+        with torch.no_grad():
+            for x, y in val_loader:
+                x = x.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True).view(-1).long()
+                with torch.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                    z = backbone(x)
+                loss = vpnca.eval_loss(z, y)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Nonfinite VPNCA validation loss in epoch {epoch}")
+                total_loss += loss.item() * y.numel()
+                count += y.numel()
+        print(f"[Local VPNCA val] ep={epoch} val_loss={total_loss / max(1, count):.4f}")
+
+
 # =========================================================
 # Collect embeddings from a backbone
 # =========================================================
@@ -758,6 +923,41 @@ def collect_embeddings(
             Z.append(z.cpu())
             Y.append(y.cpu())
     return torch.cat(Z, 0), torch.cat(Y, 0)
+
+
+def fit_feature_gaussians_vpnca_full(
+    Z, Y, num_classes, *, mc_samples=5, prior_std=None, init_sigma=0.05,
+    kl_weight=1.0, scale=1.0, steps=200, lr=0.01, batch_size=None, device=None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fit full Gaussian proxies to normalized features in the FedAvg space."""
+    if steps < 1 or (batch_size is not None and batch_size < 1):
+        raise ValueError("VPNCA post-fit steps and batch size must be positive")
+    Z = Z.detach().to(device=device, dtype=torch.float32)
+    Y = Y.reshape(-1).to(device=Z.device, dtype=torch.long)
+    n_samples, embed_dim = Z.shape
+    if n_samples == 0:
+        raise ValueError("VPNCA post-fit requires at least one embedding")
+    present_classes = Y.unique()
+    vpnca = VariationalProxyNCA(
+        num_classes, embed_dim, mc_samples, prior_std, init_sigma, kl_weight, scale,
+    ).to(Z.device)
+    with torch.no_grad():
+        for cls in present_classes.tolist():
+            vpnca.mu[cls] = Z[Y == cls].mean(dim=0)
+    optimizer = torch.optim.AdamW(vpnca.parameters(), lr=lr, weight_decay=1e-4)
+    for _ in range(steps):
+        z, y = Z, Y
+        if batch_size is not None and batch_size < n_samples:
+            indices = torch.randint(n_samples, (batch_size,), device=Z.device)
+            z, y = Z[indices], Y[indices]
+        optimizer.zero_grad(set_to_none=True)
+        loss = vpnca(z, y, present_classes, n_samples)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("Nonfinite VPNCA post-fit loss")
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(vpnca.parameters(), max_norm=5.0, error_if_nonfinite=True)
+        optimizer.step()
+    return vpnca.export_gaussians(present_classes)
 
 
 # =========================================================
@@ -1356,20 +1556,39 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
           f"alpha={cfg.alpha} | rounds={cfg.num_rounds} | partition={cfg.partition_mode}")
     print(f"Local LR={cfg.lr_emb:g} | FIT_MODE={cfg.fit_mode} | head={'cosine' if cfg.use_cosine_head else 'linear'}")
 
-    # ---- Local training (CE) ----
+    if cfg.local_loss not in ("ce", "vpnca"):
+        raise ValueError("local_loss must be 'ce' or 'vpnca'")
+    vpnca_options = {
+        "mc_samples": cfg.vpnca_mc_samples,
+        "prior_std": cfg.resolved_vpnca_prior_std,
+        "init_sigma": cfg.vpnca_init_sigma,
+        "kl_weight": cfg.vpnca_kl_weight,
+        "scale": cfg.vpnca_scale,
+    }
+
+    # ---- Local training ----
     client_backbones = [
         MobileNetAttentionEmbedder(cfg.embed_dim, cfg.backbone_trainable, in_channels=3, fix_bn=cfg.fix_bn).to(device)
         for _ in range(cfg.num_clients)
     ]
-    client_clfs = [CEClassifier(cfg.embed_dim, num_classes).to(device) for _ in range(cfg.num_clients)]
-
-    for cid in range(cfg.num_clients):
-        print(f"\n--- Client {cid} (CE) ---")
-        train_embedder_ce(
-            client_backbones[cid], client_clfs[cid],
-            client_tr_loaders[cid], client_va_loaders[cid],
-            epochs=cfg.epochs_emb, lr=cfg.lr_emb, device=device, use_amp=cfg.use_amp
-        )
+    if cfg.local_loss == "ce":
+        client_clfs = [CEClassifier(cfg.embed_dim, num_classes).to(device) for _ in range(cfg.num_clients)]
+        for cid in range(cfg.num_clients):
+            print(f"\n--- Client {cid} (CE) ---")
+            train_embedder_ce(
+                client_backbones[cid], client_clfs[cid],
+                client_tr_loaders[cid], client_va_loaders[cid],
+                epochs=cfg.epochs_emb, lr=cfg.lr_emb, device=device, use_amp=cfg.use_amp
+            )
+    else:
+        for cid, counts in enumerate(client_label_counts):
+            print(f"\n--- Client {cid} (VPNCA) ---")
+            vpnca = VariationalProxyNCA(num_classes, cfg.embed_dim, **vpnca_options)
+            train_embedder_vpnca(
+                client_backbones[cid], vpnca, client_tr_loaders[cid], client_va_loaders[cid],
+                np.flatnonzero(counts), int(counts.sum()),
+                epochs=cfg.epochs_emb, lr=cfg.lr_emb, device=device, use_amp=cfg.use_amp,
+            )
 
     global_backbone = MobileNetAttentionEmbedder(
         cfg.embed_dim, cfg.backbone_trainable, in_channels=3, fix_bn=cfg.fix_bn
@@ -1385,8 +1604,15 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
     # ---- Fit per-client class Gaussians on embeddings ----
     client_gauss: List[Tuple[torch.Tensor, torch.Tensor]] = []
     for cid in range(cfg.num_clients):
+        feature_loader = client_tr_loaders[cid]
+        if cfg.fit_mode == "vpnca_full":
+            # Traverse the underlying subset once so replacement sampling cannot omit rare classes.
+            feature_loader = DataLoader(
+                feature_loader.dataset, batch_size=cfg.batch_size,
+                num_workers=cfg.num_workers, pin_memory=pin_memory,
+            )
         Zc, Yc = collect_embeddings(
-            global_backbone, client_tr_loaders[cid], normalize=True, device=device, use_amp=cfg.use_amp
+            global_backbone, feature_loader, normalize=True, device=device, use_amp=cfg.use_amp
         )
         if cfg.fit_mode == "vi_diag":
             mu, L = fit_feature_gaussians_vi_diag(Zc, Yc, num_classes, steps=cfg.num_svi_steps, lr=cfg.svi_lr)
@@ -1394,8 +1620,14 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
             mu, L = fit_feature_gaussians_fullrank(
                 Zc, Yc, num_classes, ridge=cfg.ridge, shrink=cfg.shrink, tied_cov=cfg.use_tied_cov
             )
+        elif cfg.fit_mode == "vpnca_full":
+            steps = min(cfg.vpnca_post_steps, 10) if cfg.debug else cfg.vpnca_post_steps
+            mu, L = fit_feature_gaussians_vpnca_full(
+                Zc, Yc, num_classes, **vpnca_options, steps=steps, lr=cfg.vpnca_post_lr,
+                batch_size=cfg.batch_size, device=device,
+            )
         else:
-            raise ValueError("FIT_MODE must be 'vi_diag' or 'moments_full'")
+            raise ValueError("FIT_MODE must be 'vi_diag', 'moments_full' or 'vpnca_full'")
         client_gauss.append((mu, L))
 
     # ---- Aggregate (server) ----

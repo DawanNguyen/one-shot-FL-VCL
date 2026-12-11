@@ -1,10 +1,11 @@
-"""CLI entrypoint and multi-seed runner for VCL-FPFT Phase 1 reproduction."""
+"""CLI entrypoint and multi-seed runner for VCL-FPFT reproduction."""
 
 import argparse
 import csv
 import json
 import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
@@ -91,9 +92,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fit-mode",
         type=str,
-        default=None,
-        choices=["vi_diag", "moments_full"],
+        default="moments_full",
+        choices=["vi_diag", "moments_full", "vpnca_full"],
     )
+    parser.add_argument("--local-loss", choices=["ce", "vpnca"], default="ce")
+    parser.add_argument("--vpnca-mc-samples", type=int, default=5)
+    parser.add_argument("--vpnca-prior-std", type=float, default=None,
+                        help="Gaussian prior standard deviation (default: 1/sqrt(embed_dim)).")
+    parser.add_argument("--vpnca-init-sigma", type=float, default=0.05)
+    parser.add_argument("--vpnca-kl-weight", type=float, default=1.0)
+    parser.add_argument("--vpnca-scale", type=float, default=1.0)
+    parser.add_argument("--vpnca-post-steps", type=int, default=200)
+    parser.add_argument("--vpnca-post-lr", type=float, default=0.01)
     parser.add_argument("--epochs-emb", type=int, default=None)
     parser.add_argument("--head-epochs", type=int, default=None)
     parser.add_argument("--num-tasks", type=int, default=None)
@@ -121,6 +131,14 @@ def build_config_from_args(args: argparse.Namespace, seed: Optional[int] = None)
         "alpha": args.alpha,
         "partition_mode": args.partition_mode,
         "fit_mode": args.fit_mode,
+        "local_loss": args.local_loss,
+        "vpnca_mc_samples": args.vpnca_mc_samples,
+        "vpnca_prior_std": args.vpnca_prior_std,
+        "vpnca_init_sigma": args.vpnca_init_sigma,
+        "vpnca_kl_weight": args.vpnca_kl_weight,
+        "vpnca_scale": args.vpnca_scale,
+        "vpnca_post_steps": args.vpnca_post_steps,
+        "vpnca_post_lr": args.vpnca_post_lr,
         "epochs_emb": args.epochs_emb,
         "head_epochs": args.head_epochs,
         "num_tasks": args.num_tasks,
@@ -216,9 +234,20 @@ def _common_config_value(seed_results: Sequence[Dict[str, Any]], key: str) -> An
     return values.pop() if len(values) == 1 else None
 
 
+def write_json_atomic(path: Path, result: Dict[str, Any]) -> None:
+    payload = json.dumps(result, indent=2)
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        temporary.write_text(payload, encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def write_summary_files(output_dir: Path, summary: Dict[str, Any]) -> None:
     summary_json = output_dir / "summary.json"
-    summary_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    write_json_atomic(summary_json, summary)
 
     summary_csv = output_dir / "summary.csv"
     with summary_csv.open("w", newline="", encoding="utf-8") as f:
@@ -249,7 +278,7 @@ def run_seeds(
             t0 = time.perf_counter()
             result = runner_fn(cfg)
             result["duration_sec"] = round(time.perf_counter() - t0, 3)
-            seed_json.write_text(json.dumps(result, indent=2), encoding="utf-8")
+            write_json_atomic(seed_json, result)
             write_seed_csv(seed_csv, result)
 
         seed_results.append(result)
