@@ -113,8 +113,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--fit-mode",
         type=str,
         default="moments_full",
-        choices=["vi_diag", "moments_full", "vpnca_full"],
+        choices=["vi_diag", "moments_full", "vpnca_full", "local_vpnca"],
     )
+    parser.add_argument("--fed-mode", choices=["fedavg", "frozen_shared", "no_fedavg_drift"], default="fedavg")
     parser.add_argument("--local-loss", choices=["ce", "vpnca"], default="ce")
     parser.add_argument("--vpnca-mc-samples", type=int, default=5)
     parser.add_argument("--vpnca-prior-std", type=float, default=None,
@@ -151,6 +152,7 @@ def build_config_from_args(args: argparse.Namespace, seed: int | None = None) ->
         "alpha": args.alpha,
         "partition_mode": args.partition_mode,
         "fit_mode": args.fit_mode,
+        "fed_mode": args.fed_mode,
         "local_loss": args.local_loss,
         "vpnca_mc_samples": args.vpnca_mc_samples,
         "vpnca_prior_std": args.vpnca_prior_std,
@@ -304,6 +306,7 @@ def run_seeds(
             for key, expected, old_default in (
                 ("fast_gpu", cfg.fast_gpu, False), ("val_every", cfg.resolved_val_every, 1),
                 ("compile_backbone", cfg.compile_backbone, False),
+                ("fed_mode", cfg.fed_mode, "fedavg"),
             ):
                 actual = saved.get(key, old_default)
                 if type(actual) is not type(expected) or actual != expected:

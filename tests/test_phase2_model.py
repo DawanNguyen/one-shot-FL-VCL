@@ -846,3 +846,292 @@ def test_tensorboard_cli_cuda_peak_memory(tmp_path, monkeypatch, tensorboard_rec
     writer, = tensorboard_recording[1]
     assert calls == [("reset", "cuda"), ("train", "cuda"), ("allocated", "cuda")]
     assert writer.scalars["system/peak_vram_mb"] == [(0, 34)]
+
+
+
+@pytest.mark.parametrize("fed_mode,local_loss,fit_mode", [
+    ("no_fedavg_drift", "ce", "local_vpnca"),
+    ("frozen_shared", "vpnca", "local_vpnca"),
+    ("fedavg", "vpnca", "local_vpnca"),
+    ("no_fedavg_drift", "vpnca", "vpnca_full"),
+])
+def test_k1_invalid_local_vpnca_combinations(fed_mode, local_loss, fit_mode):
+    flags = ["--fed-mode", fed_mode, "--local-loss", local_loss, "--fit-mode", fit_mode]
+    with pytest.raises(ValueError, match="local_vpnca"):
+        build_config_from_args(build_parser().parse_args(flags))
+    with pytest.raises(ValueError, match="local_vpnca"):
+        vcl.main(vcl.VCLConfig(fed_mode=fed_mode, local_loss=local_loss, fit_mode=fit_mode))
+
+
+@pytest.fixture
+def k1_data(monkeypatch):
+    class ToyImages(TensorDataset):
+        @property
+        def labels(self):
+            return self.tensors[1].numpy()
+
+    class FixedClients:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def load_partition(self, cid):
+            return list(range(4 * cid, 4 * (cid + 1)))
+
+    labels = torch.tensor([
+        0, 0, 1, 1,
+        0, 0, 1, 1,
+        0, 0, 2, 2,
+        0, 0, 3, 3,
+        0, 0, 0, 0,
+    ])
+    dataset = ToyImages(torch.randn(20, 3, 4, 4), labels)
+    monkeypatch.setattr(vcl, "build_medmnist", lambda *_a, **_kw: (dataset, dataset, dataset, labels.numpy(), 3, 4))
+    monkeypatch.setattr(vcl, "IIDUniformPartitioner", FixedClients)
+    return labels
+
+
+def test_k1_frozen_reads_complete_subsets_and_fits_full_cholesky(
+    tmp_path, monkeypatch, capsys, tensorboard_recording, k1_data,
+):
+    models, snapshots, fitted, evaluated = [], [], [], []
+    collect = vcl.collect_embeddings
+    continual = vcl.run_continual_shared_head
+    backward = torch.Tensor.backward
+
+    def backbone(*_args, **_kwargs):
+        model = nn.Sequential(nn.BatchNorm2d(3), nn.Flatten(), nn.Linear(48, 2))
+        models.append(model)
+        snapshots.append(vcl._backbone_snapshot(model))
+        return model
+
+    def check_frozen(model):
+        assert model is models[0]
+        assert not model.training
+        assert all(not p.requires_grad and p.grad is None for p in model.parameters())
+        for key, tensor in model.state_dict().items():
+            assert tensor.detach().numpy().tobytes() == snapshots[0][key].numpy().tobytes()
+
+    def read_embeddings(model, *args, **kwargs):
+        check_frozen(model)
+        return collect(model, *args, **kwargs)
+
+    def assert_no_backbone_backward(loss, *args, **kwargs):
+        check_frozen(models[0])
+        return backward(loss, *args, **kwargs)
+
+    def fit(z, labels, classes, **options):
+        cid = len(fitted)
+        assert torch.equal(labels, k1_data[cid * 4:(cid + 1) * 4])
+        assert torch.allclose(z.norm(dim=1), torch.ones(len(z)))
+        assert options["mc_samples"] == 5 and options["prior_std"] == 0.0625
+        assert options["init_sigma"] == 0.05 and options["steps"] == 200 and options["lr"] == 0.01
+        mu, cholesky = fit_feature_gaussians_vpnca_full(z, labels, classes, **options)
+        fitted.append((mu, cholesky))
+        present = cholesky[labels.unique()]
+        assert torch.equal(present, present.tril())
+        assert (present.diagonal(dim1=-2, dim2=-1) > 0).all()
+        return mu, cholesky
+
+    def run_cl(**kwargs):
+        check_frozen(kwargs["global_backbone"])
+        assert kwargs["client_gauss"] is None
+        assert [sum(count for _, _, count in uploads) for uploads in kwargs["agg"].values()] == [12, 4, 2, 2]
+        evaluated.append(True)
+        return continual(**kwargs)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Frozen mode trained or uploaded a backbone")
+
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", backbone)
+    monkeypatch.setattr(vcl, "collect_embeddings", read_embeddings)
+    monkeypatch.setattr(vcl, "fit_feature_gaussians_vpnca_full", fit)
+    monkeypatch.setattr(torch.Tensor, "backward", assert_no_backbone_backward)
+    monkeypatch.setattr(vcl, "run_continual_shared_head", run_cl)
+    for name in ("train_embedder_ce", "train_embedder_vpnca", "_load_fedavg"):
+        monkeypatch.setattr(vcl, name, unexpected)
+
+    cfg = vcl.VCLConfig(
+        fed_mode="frozen_shared", local_loss="vpnca", fit_mode="vpnca_full", num_clients=5,
+        device="cpu", embed_dim=2, head_epochs=1, num_tasks=4, batch_size=4, vpnca_prior_std=0.0625,
+        per_class_synth=4, replay_per_old_class=4, quiet=True, progress_events=True,
+        tb_logdir=str(tmp_path), fast_gpu=True, compile_backbone=True,
+    )
+    result = vcl.main(cfg)
+    assert result["config"]["fed_mode"] == "frozen_shared"
+    assert result.get("k1_drift_diagnostics") is None
+    assert len(models) == 1 and len(fitted) == 5 and evaluated == [True]
+    check_frozen(models[0])
+    assert result["task_splits"] == [[0], [1], [2], [3]]
+    assert math.isfinite(result["class_il"]["avg_acc"])
+    events = [json.loads(line.removeprefix("@@PROGRESS "))["event"]
+              for line in capsys.readouterr().out.splitlines()]
+    assert events == ["gaussians", "oneshot_head", *["cl_task"] * 4]
+    writer, = tensorboard_recording[1]
+    assert {tag.split("/")[0] for tag in writer.scalars} == {"oneshot", "cl", "summary"}
+    assert writer.text[0][0] == "config/json"
+    assert writer.hparams[0][0]["fed_mode"] == "frozen_shared"
+
+
+def test_k1_drift_independent_local_exports_and_parameter_diagnostics(
+    tmp_path, monkeypatch, tensorboard_recording, k1_data,
+):
+    class ToyBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor([1., 2.]))
+            self.bn = nn.BatchNorm2d(3)
+
+        def forward(self, x):
+            return self.bn(x).mean((2, 3))[:, :2] * self.weight
+
+    models, trained, exports, eval_weights, accuracies, primary_rng = [], [], [], [], [], []
+    vectors = torch.tensor([[1., 0.], [0., 1.], [-1., 0.], [0., -1.], [1., 0.]])
+    evaluate = vcl._evaluate_one_shot
+    continual = vcl.run_continual_shared_head
+    export = VariationalProxyNCA.export_gaussians
+
+    def backbone(*_args, **_kwargs):
+        model = ToyBackbone()
+        models.append(model)
+        return model
+
+    def train(model, proxy, _train, _val, classes, n_samples, **options):
+        cid = len(trained)
+        assert options["epochs"] == 50 and options["training_forward"] is None
+        assert np.array_equal(classes, k1_data[cid * 4:(cid + 1) * 4].unique().numpy())
+        assert n_samples == 4
+        assert torch.equal(model.weight, torch.tensor([1., 2.]))
+        assert torch.equal(model.bn.running_mean, torch.zeros(3))
+        assert all(p.grad is None for p in model.parameters())
+        with torch.no_grad():
+            model.weight.add_((cid + 1) * torch.tensor([3., 4.]))
+            model.bn.running_mean.fill_(1000 * (cid + 1))
+            proxy.mu[0].copy_(vectors[cid])
+            proxy.mu[1:].fill_(1.)
+        trained.append(proxy)
+
+    def export_local(proxy, classes):
+        assert proxy is trained[len(exports)]
+        result = export(proxy, classes)
+        exports.append(result)
+        return result
+
+    def one_shot(model, head, loader, cfg):
+        eval_weights.append((model.weight.tolist(), model.bn.running_mean.tolist()))
+        metrics = evaluate(model, head, loader, cfg)
+        with torch.no_grad():
+            images, labels = loader.dataset.tensors
+            predictions = head(F.normalize(model(images), dim=1)).argmax(dim=1)
+            accuracy = 100 * int((predictions == labels).sum()) / len(labels)
+        assert metrics[0] == accuracy
+        accuracies.append(accuracy)
+        return metrics
+
+    def run_cl(**kwargs):
+        model = kwargs["global_backbone"]
+        eval_weights.append((model.weight.tolist(), model.bn.running_mean.tolist()))
+        assert kwargs["client_gauss"] is None
+        for c, uploads in kwargs["agg"].items():
+            expected = []
+            for cid, (mu, cholesky) in enumerate(exports):
+                count = (k1_data[cid * 4:(cid + 1) * 4] == c).sum().item()
+                if count:
+                    expected.append((mu[c], cholesky[c], count))
+            for (mu, cholesky, n), (want_mu, want_l, want_n) in zip(uploads, expected, strict=True):
+                assert torch.equal(mu, want_mu) and torch.equal(cholesky, want_l) and n == want_n
+        result = continual(**kwargs)
+        primary_rng.append(torch.random.get_rng_state())
+        return result
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Drift mode averaged the backbone, post-fit proxies or compiled on CPU")
+
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", backbone)
+    monkeypatch.setattr(vcl, "train_embedder_vpnca", train)
+    monkeypatch.setattr(VariationalProxyNCA, "export_gaussians", export_local)
+    monkeypatch.setattr(vcl, "_evaluate_one_shot", one_shot)
+    monkeypatch.setattr(vcl, "run_continual_shared_head", run_cl)
+    monkeypatch.setattr(vcl, "_load_fedavg", unexpected)
+    monkeypatch.setattr(vcl, "fit_feature_gaussians_vpnca_full", unexpected)
+    monkeypatch.setattr(torch, "compile", unexpected)
+    cfg = vcl.VCLConfig(
+        fed_mode="no_fedavg_drift", local_loss="vpnca", fit_mode="local_vpnca", num_clients=5,
+        device="cpu", embed_dim=2, head_epochs=1, num_tasks=4, batch_size=4,
+        per_class_synth=4, replay_per_old_class=4, quiet=True,
+        tb_logdir=str(tmp_path), fast_gpu=True, compile_backbone=True,
+    )
+    result = vcl.main(cfg)
+    assert len(models) == 1 and len(set(trained)) == len(exports) == 5
+    assert eval_weights == [([1., 2.], [0.] * 3)] * 2 + [([4., 6.], [1000.] * 3)]
+    assert models[0].weight.tolist() == [1., 2.]
+    diagnostics = result["k1_drift_diagnostics"]
+    assert set(diagnostics) == {
+        "client0_backbone_one_shot_acc", "mean_pairwise_mu_cosine",
+        "mean_backbone_l2_drift", "mean_pairwise_backbone_l2",
+    }
+    assert result["one_shot_test_acc"] == accuracies[0]
+    assert diagnostics["client0_backbone_one_shot_acc"] == accuracies[1]
+    assert torch.equal(torch.random.get_rng_state(), primary_rng[0])
+    # Class 0 contributes 10 pairs whose cosines sum to -2, and class 1 contributes one +1 pair.
+    assert diagnostics["mean_pairwise_mu_cosine"] == pytest.approx(-1 / 11)
+    assert diagnostics["mean_backbone_l2_drift"] == 15.0
+    assert diagnostics["mean_pairwise_backbone_l2"] == 10.0
+    writer, = tensorboard_recording[1]
+    assert {tag: series for tag, series in writer.scalars.items() if tag.startswith("k1_drift/")} == {
+        f"k1_drift/{key}": [(0, value)] for key, value in diagnostics.items()
+    }
+
+
+def test_k1_drift_cuda_compile_reuses_one_wrapper_and_no_shared_classes(monkeypatch):
+    model = nn.Linear(2, 2)
+    nn.init.zeros_(model.weight)
+    init_state = vcl._backbone_snapshot(model)
+    compiled, trained, parameters = [], [], []
+    agg = {}
+
+    def compile_model(backbone, **options):
+        assert backbone is model
+        compiled.append(options)
+        return model.forward
+
+    def train(backbone, proxy, _train, _val, _classes, _n_samples, *, training_forward, **_options):
+        assert training_forward == model.forward
+        assert torch.equal(backbone.weight, init_state["weight"])
+        with torch.no_grad():
+            backbone.weight.add_(len(trained) + 1)
+        trained.append(proxy)
+
+    def upload(cid, backbone, gaussians):
+        mu, L = gaussians
+        agg[cid] = [(mu[cid], L[cid], 1)]
+        parameters.append(vcl._parameter_vector(backbone))
+
+    monkeypatch.setattr(torch, "compile", compile_model)
+    monkeypatch.setattr(vcl, "train_embedder_vpnca", train)
+    cfg = vcl.VCLConfig(
+        device="cuda", compile_backbone=True, local_loss="vpnca", embed_dim=2, num_clients=2,
+        fed_mode="no_fedavg_drift", fit_mode="local_vpnca", quiet=True,
+    )
+    initial_parameters = vcl._parameter_vector(model)
+    assert vcl._train_client_backbones(
+        cfg, None, None, [None] * 2, [None] * 2, [np.array([1, 0]), np.array([0, 1])], 2, {},
+        shared_init=(model, init_state), record_local=upload,
+    ) is None
+    assert compiled == [{"mode": "default", "dynamic": True}] and len(set(trained)) == 2
+    assert vcl._drift_diagnostics(agg, initial_parameters, parameters) == {
+        "mean_pairwise_mu_cosine": None,
+        "mean_backbone_l2_drift": 3.0,
+        "mean_pairwise_backbone_l2": 2.0,
+    }
+
+
+def test_k1_cli_fed_mode_defaults_and_resume(tmp_path):
+    parser = build_parser()
+    assert build_config_from_args(parser.parse_args([])).to_dict()["fed_mode"] == "fedavg"
+    flags = ["--fed-mode", "frozen_shared", "--local-loss", "vpnca", "--fit-mode", "vpnca_full"]
+    cfg = build_config_from_args(parser.parse_args(flags))
+    assert cfg.to_dict()["fed_mode"] == "frozen_shared"
+    for saved in ({}, {"fed_mode": "no_fedavg_drift"}):
+        (tmp_path / "seed_42.json").write_text(json.dumps({"config": saved}), encoding="utf-8")
+        with pytest.raises(ValueError, match="resume config mismatch for fed_mode"):
+            runner.main([*flags, "--seeds", "42", "--output-dir", str(tmp_path)])
