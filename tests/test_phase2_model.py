@@ -5,6 +5,7 @@ import math
 from contextlib import nullcontext
 from copy import deepcopy
 from importlib import import_module
+from inspect import signature
 from pathlib import Path
 
 import numpy as np
@@ -1397,3 +1398,220 @@ def test_k5_standard_communication_round_and_cli_resume(
         runner.run_seeds(parser.parse_args(args))
     with pytest.raises(SystemExit):
         parser.parse_args(["--cl-protocol", "unknown"])
+
+
+# =========================================================
+# Step 3 Lean BloodMNIST Baselines
+# =========================================================
+baselines = import_module("vcl_fpft.phase2_baselines" if PRIVATE else "phase2_baselines")
+baseline_runner = import_module("scripts.run_phase2_baselines" if PRIVATE else "run_phase2_baselines")
+
+
+def _make_synthetic_dataset(num_samples: int = 48, num_classes: int = 4, seed: int = 7):
+    gen = torch.Generator().manual_seed(seed)
+    labels = torch.arange(num_samples) % num_classes
+    images = torch.randn(num_samples, 3, 4, 4, generator=gen) + labels.view(-1, 1, 1, 1).float() * 0.5
+    ds = TensorDataset(images, labels)
+    ds.labels = labels.numpy()
+    return ds, labels.numpy()
+
+
+class _ToyEmbedder(nn.Sequential):
+    def __init__(self, dim, *_args, **_kwargs):
+        super().__init__(nn.Flatten(), nn.Linear(3 * 4 * 4, dim))
+
+
+@pytest.mark.parametrize("baseline_name", ["finetune", "lwf"])
+def test_step3_finetune_and_lwf_zero_future_leakage_and_kd(monkeypatch, baseline_name):
+    train_ds, y_train = _make_synthetic_dataset(48, num_classes=4, seed=11)
+    test_ds, _ = _make_synthetic_dataset(24, num_classes=4, seed=12)
+    monkeypatch.setattr(vcl, "build_medmnist", lambda *_a, **_kw: (train_ds, test_ds, test_ds, y_train, 3, 4))
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", _ToyEmbedder)
+
+    seen_batch_labels = []
+    future_grad_norms = []
+    teachers_seen = []
+    orig_train_loop = baselines._train_step_loop
+
+    def spy_train_loop(backbone, head, loader, loss_fn, cfg, **kwargs):
+        # Inspect batches and loss_fn teacher / gradients
+        task_labels = set()
+        for _x, y in loader:
+            task_labels.update(y.reshape(-1).tolist())
+        seen_batch_labels.append(task_labels)
+
+        # Check closure/defaults for teacher (LwF) and active classes
+        closure_vars = {}
+        if loss_fn.__closure__:
+            for name, cell in zip(loss_fn.__code__.co_freevars, loss_fn.__closure__, strict=True):
+                closure_vars[name] = cell.cell_contents
+        sig = signature(loss_fn)
+        if "teach" in sig.parameters:
+            teachers_seen.append(sig.parameters["teach"].default)
+        active = sig.parameters["active"].default if "active" in sig.parameters else closure_vars.get("active", [])
+        future = [c for c in range(4) if c not in active]
+        if future:
+            x0, y0 = next(iter(loader))
+            head.zero_grad(set_to_none=True)
+            logits0 = head(backbone(x0))
+            loss0 = loss_fn(x0, y0.reshape(-1).long(), logits0)
+            loss0.backward()
+            future_grad_norms.append(float(head.fc.weight.grad[future].abs().sum().item()))
+            future_grad_norms.append(float(head.fc.bias.grad[future].abs().sum().item()))
+            head.zero_grad(set_to_none=True)
+            backbone.zero_grad(set_to_none=True)
+
+        return orig_train_loop(backbone, head, loader, loss_fn, cfg, **kwargs)
+
+    monkeypatch.setattr(baselines, "_train_step_loop", spy_train_loop)
+
+    cfg = baselines.BaselineConfig.from_args(
+        baseline=baseline_name, num_tasks=2, epochs_emb=1, batch_size=8,
+        embed_dim=6, device="cpu", quiet=True,
+    )
+    result = baselines.main(cfg)
+
+    assert result["communication_rounds"] == 0
+    assert result["baseline_info"]["baseline"] == baseline_name
+    assert result["baseline_info"]["cl_applicable"] is True
+    assert result["baseline_info"]["memory_budget"] == 0
+    assert seen_batch_labels == [{0, 1}, {2, 3}]
+    assert future_grad_norms and all(g == 0.0 for g in future_grad_norms)
+
+    if baseline_name == "lwf":
+        assert teachers_seen[0] is None
+        t_backbone, t_head = teachers_seen[1]
+        assert not any(p.requires_grad for p in t_backbone.parameters())
+        assert not any(p.requires_grad for p in t_head.parameters())
+        # Verify KD loss > 0 and finite on Task 1
+        x_probe, _y_probe = next(iter(DataLoader(Subset(train_ds, [2, 3]), batch_size=2)))
+        with torch.no_grad():
+            s_logits = torch.randn(2, 4)
+            t_logits = t_head(t_backbone(x_probe))
+            T = cfg.distill_t
+            kd = (T**2) * F.kl_div(
+                F.log_softmax(s_logits[:, [0, 1]] / T, dim=1),
+                F.softmax(t_logits[:, [0, 1]] / T, dim=1),
+                reduction="batchmean",
+            )
+            assert math.isfinite(kd.item()) and kd.item() > 0
+
+
+def test_step3_icarl_herding_memory_budget_and_nme(monkeypatch):
+    # Deterministic herding check on synthetic 2D embeddings
+    feats = torch.tensor([
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [0.9, 0.1],
+        [0.1, 0.9],
+    ])
+    picked = baselines.select_herding_exemplars(feats, 2)
+    assert len(picked) == 2 and len(set(picked)) == 2
+    # [0.9, 0.1] and [0.1, 0.9] are closer to the symmetric mean after L2 normalization
+    assert set(picked) == {2, 3}
+
+    train_ds, y_train = _make_synthetic_dataset(64, num_classes=4, seed=21)
+    test_ds, _ = _make_synthetic_dataset(24, num_classes=4, seed=22)
+    monkeypatch.setattr(vcl, "build_medmnist", lambda *_a, **_kw: (train_ds, test_ds, test_ds, y_train, 3, 4))
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", _ToyEmbedder)
+
+    seen_replay_labels = []
+    orig_make_loader = baselines._make_subset_loader
+
+    def spy_loader(ds, indices, resident, cfg, *, shuffle=False, balanced=False):
+        if indices is not None and shuffle:
+            seen_replay_labels.append(set(y_train[indices].tolist()))
+        return orig_make_loader(ds, indices, resident, cfg, shuffle=shuffle, balanced=balanced)
+
+    monkeypatch.setattr(baselines, "_make_subset_loader", spy_loader)
+
+    cfg = baselines.BaselineConfig.from_args(
+        baseline="icarl", num_tasks=2, epochs_emb=1, batch_size=8,
+        embed_dim=6, icarl_memory=12, device="cpu", quiet=True,
+    )
+    result = baselines.main(cfg)
+
+    # Task 0 trains on {0,1}; Task 1 trains on {2,3} + exemplars from {0,1} (no future classes)
+    assert seen_replay_labels[0] == {0, 1}
+    assert seen_replay_labels[1] == {0, 1, 2, 3}
+    info = result["baseline_info"]
+    assert info["baseline"] == "icarl"
+    assert info["classifier"] == "nme"
+    assert info["memory_budget"] == 12
+    assert info["exemplars_per_class_final"] == 3
+    assert info["total_exemplars_final"] <= 12
+    assert isinstance(info["linear_head_overall_test_acc"], float)
+    assert math.isfinite(info["linear_head_overall_test_acc"])
+    assert result["communication_rounds"] == 0
+    assert len(result["class_il_acc_matrix"]) == 2
+    assert len(result["task_il_acc_matrix"]) == 2
+
+
+def test_step3_fedavg1_averages_backbone_and_head(monkeypatch):
+    train_ds, y_train = _make_synthetic_dataset(60, num_classes=4, seed=31)
+    test_ds, _ = _make_synthetic_dataset(20, num_classes=4, seed=32)
+    monkeypatch.setattr(vcl, "build_medmnist", lambda *_a, **_kw: (train_ds, test_ds, test_ds, y_train, 3, 4))
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", _ToyEmbedder)
+
+    fedavg_targets = []
+    orig_load_fedavg = vcl._load_fedavg
+
+    def spy_load_fedavg(mod, states, device):
+        fedavg_targets.append((type(mod).__name__, len(states)))
+        return orig_load_fedavg(mod, states, device)
+
+    monkeypatch.setattr(vcl, "_load_fedavg", spy_load_fedavg)
+
+    cfg = baselines.BaselineConfig.from_args(
+        baseline="fedavg1", num_clients=3, num_tasks=2, epochs_emb=1, batch_size=10,
+        embed_dim=6, min_size=5, device="cpu", quiet=True,
+    )
+    result = baselines.main(cfg)
+
+    assert fedavg_targets == [("_ToyEmbedder", 3), ("CEClassifier", 3)]
+    assert result["communication_rounds"] == 1
+    assert result["overall_test_acc"] == result["one_shot_test_acc"]
+    assert result["baseline_info"]["setting"] == "federated_1round"
+    assert result["baseline_info"]["cl_applicable"] is False
+
+
+def test_step3_joint_oracle_and_resume_mismatch(monkeypatch, tmp_path):
+    train_ds, y_train = _make_synthetic_dataset(48, num_classes=4, seed=41)
+    test_ds, _ = _make_synthetic_dataset(20, num_classes=4, seed=42)
+    monkeypatch.setattr(vcl, "build_medmnist", lambda *_a, **_kw: (train_ds, test_ds, test_ds, y_train, 3, 4))
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", _ToyEmbedder)
+
+    seen_classes = set()
+    orig_train_loop = baselines._train_step_loop
+
+    def spy_train_loop(backbone, head, loader, loss_fn, cfg, **kwargs):
+        for _x, y in loader:
+            seen_classes.update(y.reshape(-1).tolist())
+        return orig_train_loop(backbone, head, loader, loss_fn, cfg, **kwargs)
+
+    monkeypatch.setattr(baselines, "_train_step_loop", spy_train_loop)
+
+    parser = baseline_runner.build_parser()
+    base_args = [
+        "--baseline", "joint", "--seeds", "42", "--output-dir", str(tmp_path),
+        "--epochs-emb", "1", "--batch-size", "8", "--num-tasks", "2", "--quiet", "--resume",
+    ]
+    summary = baseline_runner.run_seeds(parser.parse_args(base_args))
+    assert seen_classes == {0, 1, 2, 3}
+    assert summary["seeds"] == [42]
+
+    seed_payload = json.loads((tmp_path / "seed_42.json").read_text(encoding="utf-8"))
+    assert seed_payload["communication_rounds"] == 0
+    assert seed_payload["baseline_info"]["cl_applicable"] is False
+    assert seed_payload["overall_test_acc"] == seed_payload["one_shot_test_acc"]
+
+    with pytest.raises(ValueError, match="resume config mismatch for baseline"):
+        baseline_runner.run_seeds(parser.parse_args([
+            "--baseline", "icarl", "--seeds", "42", "--output-dir", str(tmp_path), "--quiet", "--resume",
+        ]))
+    with pytest.raises(ValueError, match="resume config mismatch for icarl_memory"):
+        baseline_runner.run_seeds(parser.parse_args([
+            "--baseline", "joint", "--icarl-memory", "100", "--seeds", "42",
+            "--output-dir", str(tmp_path), "--quiet", "--resume",
+        ]))
+
