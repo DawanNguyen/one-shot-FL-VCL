@@ -706,7 +706,7 @@ def test_tensorboard_training_parity_and_logging_contract(
         expected_steps[f"local/client_{client}/val_loss"] = val_steps
     assert writer.scalars["oneshot/test_acc"] == [(0, logged["one_shot_test_acc"])]
     assert writer.scalars["oneshot/test_loss"] == [(0, logged["one_shot_test_loss"])]
-    final_metrics = {"overall_test_acc": logged["overall_test_acc"]}
+    final_metrics = {"overall_test_acc": logged["overall_test_acc"], "communication_rounds": 1}
     for mode in ("class_il", "task_il"):
         matrix = logged[f"{mode}_acc_matrix"]
         for task in range(2):
@@ -1135,3 +1135,265 @@ def test_k1_cli_fed_mode_defaults_and_resume(tmp_path):
         (tmp_path / "seed_42.json").write_text(json.dumps({"config": saved}), encoding="utf-8")
         with pytest.raises(ValueError, match="resume config mismatch for fed_mode"):
             runner.main([*flags, "--seeds", "42", "--output-dir", str(tmp_path)])
+
+
+
+@pytest.mark.parametrize(
+    "local_loss,fit_mode,fast_gpu",
+    [("ce", "moments_full", False), ("vpnca", "vpnca_full", True)],
+)
+def test_k5_strict_rounds_freeze_backbone_and_keep_future_data_out(
+    monkeypatch, tensorboard_recording, tmp_path, local_loss, fit_mode, fast_gpu,
+):
+    class ToyBackbone(nn.Sequential):
+        def __init__(self, dim, *_args, **_kwargs):
+            super().__init__(nn.Conv2d(3, dim, 1), nn.BatchNorm2d(dim), nn.AdaptiveAvgPool2d(1), nn.Flatten())
+
+    class FixedClients:
+        def __init__(self, labels, num_clients, alpha, *, min_size, seed, fix_dirichlet):
+            assert (num_clients, alpha, fix_dirichlet) == (5, 0.3, True)
+
+        def load_partition(self, cid):
+            return partitions[cid]
+
+    labels = torch.tensor([
+        0, 1, 0, 1, 2, 2, 3, 4,
+        0, 0, 0, 1, 4, 4, 5, 6,
+        2, 2, 3, 3, 4, 5, 6, 7,
+        0, 1, 1, 1, 2, 6, 6, 7,
+        0, 0, 0, 1, 3, 5, 7, 7,
+    ])
+    partitions = [list(range(start, start + 8)) for start in range(0, len(labels), 8)]
+    images = torch.randn(40, 3, 4, 4)
+    images[:, 0, 0, 0] = torch.arange(len(labels))
+    dataset = TensorDataset(images, labels)
+    dataset.labels = labels.numpy()
+    monkeypatch.setattr(vcl, "build_medmnist", lambda *_a, **_kw: (dataset, dataset, dataset, labels.numpy(), 3, 8))
+    monkeypatch.setattr(vcl, "DirichletPartitioner", FixedClients)
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", ToyBackbone)
+
+    batches = {"train": [], "val": []}
+    train = vcl._train_embedder
+
+    def record_local(backbone, classifier, tr, va, train_loss, val_loss, *options, **kwargs):
+        if local_loss == "ce":
+            assert classifier.fc.out_features == 2
+
+        def record(loss, role):
+            def wrapped(z, y):
+                batches[role].extend(y.tolist())
+                assert set(y.tolist()) <= {0, 1}
+                return loss(z, y)
+            return wrapped
+
+        return train(backbone, classifier, tr, va, record(train_loss, "train"), record(val_loss, "val"),
+                     *options, **kwargs)
+
+    monkeypatch.setattr(vcl, "_train_embedder", record_local)
+    if local_loss == "vpnca":
+        train_proxy = vcl.train_embedder_vpnca
+
+        def record_proxy(backbone, proxy, tr, va, present, count, **kwargs):
+            assert set(present) <= {0, 1}
+            assert proxy.mu.shape[0] == 2
+            return train_proxy(backbone, proxy, tr, va, present, count, **kwargs)
+
+        monkeypatch.setattr(vcl, "train_embedder_vpnca", record_proxy)
+
+    average = vcl._load_fedavg
+    snapshot = {}
+    frozen = []
+
+    def record_average(backbone, states, device):
+        assert len(states) == 4
+        average(backbone, states, device)
+        frozen.append(backbone)
+        snapshot.update(vcl._backbone_snapshot(backbone))
+
+    def assert_frozen(backbone):
+        assert backbone is frozen[0]
+        assert not backbone.training and all(not p.requires_grad for p in backbone.parameters())
+        for key, tensor in backbone.state_dict().items():
+            assert torch.equal(tensor, snapshot[key]), key
+
+    monkeypatch.setattr(vcl, "_load_fedavg", record_average)
+    collect = vcl.collect_embeddings
+    passed_indices = []
+
+    def record_embeddings(backbone, loader, **kwargs):
+        assert_frozen(backbone)
+        if kwargs.get("resident"):
+            return collect(backbone, loader, **kwargs)
+        materialized = list(loader)
+        indices = torch.cat([x[:, 0, 0, 0].long() for x, _ in materialized])
+        passed_indices.append(indices.tolist())
+        features, targets = collect(backbone, materialized, **kwargs)
+        assert torch.allclose(features.norm(dim=1), torch.ones(len(indices)))
+        assert torch.equal(targets, labels[indices])
+        return features, targets
+
+    monkeypatch.setattr(vcl, "collect_embeddings", record_embeddings)
+    upload = vcl._upload_task_features
+    initialize = vcl._initialize_task_rows
+    teachers = []
+    make_head = vcl.make_head
+    original_prior = vcl._mixed_class_prior
+    expected_priors = []
+    consumed_priors = []
+
+    def record_head(*args, **kwargs):
+        head = make_head(*args, **kwargs)
+
+        def record_teacher(_module, _incompatible):
+            teachers.append(deepcopy(head.state_dict()))
+
+        head.register_load_state_dict_post_hook(record_teacher)
+        return head
+
+    def inspect_upload(cfg, backbone, agg, seen_counts, *args):
+        task, classes, _ = args[-3:]
+        assert seen_counts.dtype == np.int64
+        assert all(not agg[c] for c in range(classes[0], 8))
+        seen_counts[classes[0]:] = 0
+        expected_past = np.bincount(labels[labels < classes[0]].numpy(), minlength=8)[:classes[0]]
+        np.testing.assert_array_equal(seen_counts[:classes[0]], expected_past)
+        start = len(passed_indices)
+        result = upload(cfg, backbone, agg, seen_counts, *args)
+        expected_indices = [[i for i in part if labels[i].item() in classes] for part in partitions]
+        assert passed_indices[start:] == [part for part in expected_indices if part]
+        assert all(not agg[c] for c in range(classes[-1] + 1, 8))
+        for c in classes:
+            assert seen_counts[c] == (labels == c).sum().item()
+            assert all(mu.device.type == L.device.type == "cpu" and n > 0 for mu, L, n in agg[c])
+        expected_priors.append(original_prior(seen_counts[classes], cfg))
+        if task > 0:
+            expected_priors.append(original_prior(expected_past, cfg))
+        if task == 3:
+            expected_priors.append(original_prior(seen_counts, cfg))
+        # Disturb future counts before either subset prior is calculated.
+        seen_counts[classes[-1] + 1:] = 100_000 + task
+        assert_frozen(backbone)
+        return result
+
+    def inspect_initialization(head, agg, classes):
+        before = deepcopy(head.state_dict())
+        if classes[0]:
+            assert all(torch.equal(value, teachers[-1][name]) for name, value in before.items())
+        guarded = {c: agg[c] for c in classes}
+        initialize(head, guarded, classes)
+        for name, tensor in head.state_dict().items():
+            unchanged = [c for c in range(8) if c not in classes]
+            assert torch.equal(tensor[unchanged], before[name][unchanged])
+        layer = head.fc if hasattr(head, "fc") else head
+        for c in classes:
+            mean = torch.stack([mu for mu, _, _ in agg[c]]).mean(dim=0)
+            assert torch.equal(layer.weight[c], F.normalize(mean, dim=0))
+            assert layer.bias[c].item() == 0
+
+    def record_prior(counts, cfg):
+        prior = original_prior(counts, cfg)
+        consumed_priors.append(prior)
+        return prior
+
+    monkeypatch.setattr(vcl, "make_head", record_head)
+    monkeypatch.setattr(vcl, "_initialize_task_rows", inspect_initialization)
+    monkeypatch.setattr(vcl, "_upload_task_features", inspect_upload)
+    monkeypatch.setattr(vcl, "_mixed_class_prior", record_prior)
+    one_shot = vcl._fit_and_evaluate_one_shot
+    pre_one_shot_rng = []
+
+    def record_one_shot(*args, **kwargs):
+        assert len(teachers) == 3 and len(consumed_priors) == 8
+        pre_one_shot_rng.append(torch.get_rng_state())
+        return one_shot(*args, **kwargs)
+
+    monkeypatch.setattr(vcl, "_fit_and_evaluate_one_shot", record_one_shot)
+    cfg = vcl.VCLConfig.from_preset(
+        "fixed", cl_protocol="strict_no_leak", num_clients=5, alpha=0.3, num_tasks=4, partition_mode="dirichlet",
+        local_loss=local_loss, fit_mode=fit_mode, kd_seen_only=False, fast_gpu=fast_gpu,
+        compile_backbone=True, val_every=0, epochs_emb=2, head_epochs=1, vpnca_post_steps=2,
+        embed_dim=4, batch_size=3, per_class_synth=8, replay_per_old_class=8,
+        use_cosine_head=False, quiet=True, tb_logdir=str(tmp_path), device="cpu",
+    )
+    result = vcl.main(cfg)
+    assert torch.equal(torch.get_rng_state(), pre_one_shot_rng[0])
+    assert len(consumed_priors) == len(expected_priors)
+    assert all(torch.equal(actual, expected) for actual, expected in zip(consumed_priors, expected_priors, strict=True))
+    assert len(batches["train"]) == 2 * len(batches["val"]) == 32
+    assert set(batches["val"]) == {0, 1}
+    assert_frozen(frozen[0])
+    protocol = result["k5_protocol"]
+    assert result["communication_rounds"] == protocol["communication_rounds"] == 4
+    assert protocol["backbone_train_classes"] == [0, 1]
+    assert protocol["round0_participating_clients"] == [0, 1, 3, 4]
+    for task, round_record in enumerate(protocol["task_upload_rounds"]):
+        classes = [2 * task, 2 * task + 1]
+        active_classes = [set(labels[part].tolist()).intersection(classes) for part in partitions]
+        assert round_record == {
+            "round": task + 1, "task": task, "classes": classes,
+            "participating_clients": [i for i, present in enumerate(active_classes) if present],
+            "num_uploads": sum(map(len, active_classes)),
+        }
+    writer = tensorboard_recording[1][0]
+    assert writer.scalars["summary/communication_rounds"] == [(3, 4)]
+    assert "local/client_2/train_loss" not in writer.scalars
+    assert writer.scalars["local/client_3/val_loss"][0][0] == 2
+
+
+@pytest.mark.parametrize("overrides,match", [
+    ({"cl_protocol": "unknown"}, "Unknown cl_protocol"),
+    ({"cl_protocol": "strict_no_leak", "fed_mode": "frozen_shared"}, "requires fed_mode"),
+    ({"cl_protocol": "strict_no_leak", "fit_mode": "local_vpnca"}, "does not support fit_mode"),
+])
+def test_k5_invalid_configuration(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        vcl.VCLConfig.from_preset("fixed", **overrides)
+    with pytest.raises(ValueError, match=match):
+        vcl.main(vcl.VCLConfig(**overrides))
+
+
+def test_k5_requires_at_least_one_task0_client(monkeypatch):
+    empty = torch.tensor([2, 3])
+    dataset = TensorDataset(torch.zeros(2, 3, 4, 4), empty)
+    dataset.labels = empty.numpy()
+    monkeypatch.setattr(vcl, "build_medmnist", lambda *_a, **_kw: (dataset, dataset, dataset, empty.numpy(), 3, 4))
+    cfg = vcl.VCLConfig.from_preset(
+        "fixed", partition_mode="iid_uniform", num_clients=1, num_tasks=2, cl_protocol="strict_no_leak",
+    )
+    with pytest.raises(RuntimeError, match="No clients have Task 0"):
+        vcl.main(cfg)
+
+
+def test_k5_standard_communication_round_and_cli_resume(
+    monkeypatch, tmp_path, tensorboard_recording, k1_data,
+):
+    class ToyBackbone(nn.Sequential):
+        def __init__(self, dim, *_args, **_kwargs):
+            super().__init__(nn.Flatten(), nn.Linear(3 * 4 * 4, dim))
+
+    monkeypatch.setattr(vcl, "MobileNetAttentionEmbedder", ToyBackbone)
+    cfg = vcl.VCLConfig.from_preset(
+        "fixed", num_clients=5, partition_mode="iid_uniform", num_tasks=2, device="cpu",
+        embed_dim=4, epochs_emb=1, head_epochs=1, per_class_synth=8, replay_per_old_class=8,
+        quiet=True, tb_logdir=str(tmp_path),
+    )
+    result = vcl.main(cfg)
+    assert result["communication_rounds"] == 1
+    assert result["config"]["cl_protocol"] == "standard"
+    assert tensorboard_recording[1][0].scalars["summary/communication_rounds"] == [(1, 1)]
+
+    parser = build_parser()
+    args = ["--seeds", "42", "--output-dir", str(tmp_path), "--quiet", "--resume"]
+    payload = dict(result, duration_sec=1.0)
+    del payload["config"]["cl_protocol"]
+    path = tmp_path / "seed_42.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert runner.run_seeds(parser.parse_args(args))["seeds"] == [42]
+    with pytest.raises(ValueError, match="resume config mismatch for cl_protocol"):
+        runner.run_seeds(parser.parse_args([*args, "--cl-protocol", "strict_no_leak"]))
+    payload["config"]["cl_protocol"] = "strict_no_leak"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="resume config mismatch for cl_protocol"):
+        runner.run_seeds(parser.parse_args(args))
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--cl-protocol", "unknown"])

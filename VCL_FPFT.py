@@ -166,6 +166,7 @@ class VCLConfig:
     vpnca_post_lr: float = 0.01
     tb_logdir: str | None = None
     fed_mode: str = "fedavg"
+    cl_protocol: str = "standard"
 
     @classmethod
     def from_preset(cls, preset: str, **overrides: Any) -> "VCLConfig":
@@ -207,6 +208,13 @@ class VCLConfig:
         return base
 
     def validate_federation(self) -> None:
+        if self.cl_protocol not in ("standard", "strict_no_leak"):
+            raise ValueError(f"Unknown cl_protocol: {self.cl_protocol!r}")
+        if self.cl_protocol == "strict_no_leak":
+            if self.fed_mode != "fedavg":
+                raise ValueError("strict_no_leak requires fed_mode='fedavg'")
+            if self.fit_mode == "local_vpnca":
+                raise ValueError("strict_no_leak does not support fit_mode='local_vpnca'")
         if self.fed_mode not in ("fedavg", "frozen_shared", "no_fedavg_drift"):
             raise ValueError(f"Unknown fed_mode: {self.fed_mode!r}")
         if self.local_loss not in ("ce", "vpnca"):
@@ -947,10 +955,10 @@ def make_client_loaders(
 def train_embedder_ce(
     backbone, clf, train_loader, val_loader, epochs=EPOCHS_EMB, lr=LR_EMB,
     device=DEVICE, use_amp=False, *, fast_gpu=False, val_every=None, quiet=False,
-    epoch_callback=None, training_forward=None, metrics_callback=None,
+    epoch_callback=None, training_forward=None, metrics_callback=None, target_map=None,
 ):
     def cross_entropy(z, y):
-        return F.cross_entropy(clf(z), y)
+        return F.cross_entropy(clf(z), y if target_map is None else target_map[y])
 
     _train_embedder(backbone, clf, train_loader, val_loader, cross_entropy, cross_entropy,
                     epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback,
@@ -1382,12 +1390,12 @@ def run_continual_shared_head(
     num_classes: int,
     client_gauss: list[tuple[torch.Tensor, torch.Tensor]] | None,
     cfg: VCLConfig | None = None,
-    *, test_loader=None, writer=None,
+    *, test_loader=None, writer=None, task_splits=None, upload_task=None, seen_counts=None,
 ) -> dict[str, Any] | None:
     if cfg is None:
         cfg = VCLConfig.from_preset("original")
 
-    if not cfg.use_continual_fed:
+    if upload_task is None and not cfg.use_continual_fed:
         cfg.info("[Continual] disabled.")
         return None
 
@@ -1415,7 +1423,8 @@ def run_continual_shared_head(
             cfg.batch_size, cfg.num_workers, pin_memory, str(device), cfg.use_amp,
         )
 
-    task_splits = build_class_incremental_tasks(num_classes, cfg.num_tasks)
+    if task_splits is None:
+        task_splits = build_class_incremental_tasks(num_classes, cfg.num_tasks)
     num_tasks = len(task_splits)
 
     cfg.info("\n=== Continual federated evaluation (single-head class-incremental) ===")
@@ -1432,18 +1441,19 @@ def run_continual_shared_head(
     opt = _adamw(head.parameters(), device=device, fast_gpu=cfg.fast_gpu,
                  lr=cfg.head_lr, weight_decay=cfg.head_wd)
 
-    # init head from average mu
-    with torch.no_grad():
-        avg_mu = _head_initial_means(agg, client_gauss)
-        init_w = F.normalize(avg_mu, p=2, dim=1)
-        if cfg.use_cosine_head and hasattr(head, "weight") and head.weight.shape == init_w.shape:
-            head.weight.copy_(init_w.to(device))
-            if getattr(head, "bias", None) is not None:
-                head.bias.zero_()
-        elif hasattr(head, "fc") and head.fc.weight.shape == init_w.shape:
-            head.fc.weight.copy_(init_w.to(device))
-            if head.fc.bias is not None:
-                head.fc.bias.zero_()
+    if upload_task is None:
+        # init head from average mu
+        with torch.no_grad():
+            avg_mu = _head_initial_means(agg, client_gauss)
+            init_w = F.normalize(avg_mu, p=2, dim=1)
+            if cfg.use_cosine_head and hasattr(head, "weight") and head.weight.shape == init_w.shape:
+                head.weight.copy_(init_w.to(device))
+                if getattr(head, "bias", None) is not None:
+                    head.bias.zero_()
+            elif hasattr(head, "fc") and head.fc.weight.shape == init_w.shape:
+                head.fc.weight.copy_(init_w.to(device))
+                if head.fc.bias is not None:
+                    head.fc.bias.zero_()
 
     seen_classes: list[int] = []
 
@@ -1455,15 +1465,21 @@ def run_continual_shared_head(
         cls_ids = list(map(int, cls_ids))
         cfg.info(f"\n--- Task {task_id} --- classes={cls_ids}")
 
-        teacher = make_head(num_classes, cfg=cfg).to(device)
-        teacher.load_state_dict(head.state_dict())
-        teacher.eval()
-        for p in teacher.parameters():
-            p.requires_grad = False
+        if upload_task is not None:
+            upload_task(task_id, cls_ids)
+
+        if upload_task is None or task_id > 0:
+            teacher = make_head(num_classes, cfg=cfg).to(device)
+            teacher.load_state_dict(head.state_dict())
+            teacher.requires_grad_(False).eval()
 
         # Current task synthetic data
-        prior_task = prior[cls_ids]
-        prior_task = prior_task / prior_task.sum().clamp_min(1e-8)
+        if upload_task is None:
+            prior_task = prior[cls_ids]
+            prior_task = prior_task / prior_task.sum().clamp_min(1e-8)
+        else:
+            _initialize_task_rows(head, agg, cls_ids)
+            prior_task = _mixed_class_prior(seen_counts[cls_ids], cfg)
         synth_loader = make_synth_loader_weighted_subset(
             agg, cls_ids, prior_task,
             cfg.per_class_synth * len(cls_ids),
@@ -1473,8 +1489,11 @@ def run_continual_shared_head(
         # Replay loader
         replay_iter = None
         if len(seen_classes) > 0:
-            prior_old = prior[seen_classes]
-            prior_old = prior_old / prior_old.sum().clamp_min(1e-8)
+            if upload_task is None:
+                prior_old = prior[seen_classes]
+                prior_old = prior_old / prior_old.sum().clamp_min(1e-8)
+            else:
+                prior_old = _mixed_class_prior(seen_counts[seen_classes], cfg)
             replay_loader = make_synth_loader_weighted_subset(
                 agg, seen_classes, prior_old,
                 cfg.replay_per_old_class * len(seen_classes),
@@ -1671,10 +1690,12 @@ def _backbone_snapshot(backbone):
 def _train_client_backbones(
     cfg, make_backbone, new_backbone, train_loaders, val_loaders, label_counts,
     num_classes, vpnca_options, *, writer=None, shared_init=None, record_local=None,
+    participating=None, backbone_classes=None,
 ):
     if cfg.local_loss not in ("ce", "vpnca"):
         raise ValueError("local_loss must be 'ce' or 'vpnca'")
 
+    clients = list(range(cfg.num_clients)) if participating is None else participating
     training_forward = None
     if shared_init is not None:
         raw, init_state = shared_init
@@ -1685,11 +1706,11 @@ def _train_client_backbones(
         # All backbone initializations precede the classifiers and the training draws.
         # Later temporary models stay on CPU because only their initialized state is needed.
         states = [_backbone_snapshot(raw)]
-        for _ in range(1, cfg.num_clients):
+        for _ in clients[1:]:
             states.append(_backbone_snapshot(make_backbone()))
-        backbones = [raw] * cfg.num_clients
+        backbones = [raw] * len(clients)
     else:
-        backbones = [new_backbone() for _ in range(cfg.num_clients)]
+        backbones = [new_backbone() for _ in clients]
     if (
         cfg.compile_backbone and torch.device(cfg.device).type == "cuda"
         and callable(compile_model := getattr(torch, "compile", None))
@@ -1697,10 +1718,14 @@ def _train_client_backbones(
         training_forward = compile_model(raw, mode="default", dynamic=True)
 
     if cfg.local_loss == "ce":
-        classifiers = [CEClassifier(cfg.embed_dim, num_classes).to(cfg.device) for _ in backbones]
+        output_classes = num_classes if backbone_classes is None else len(backbone_classes)
+        classifiers = [CEClassifier(cfg.embed_dim, output_classes).to(cfg.device) for _ in backbones]
+        if backbone_classes is not None:
+            target_map = torch.full((num_classes,), -1, dtype=torch.long, device=cfg.device)
+            target_map[backbone_classes] = torch.arange(output_classes, device=cfg.device)
 
     def report_epoch(client, epoch, loss):
-        cfg.progress("client_epoch", client=client + 1, num_clients=cfg.num_clients,
+        cfg.progress("client_epoch", client=client + 1, num_clients=len(clients),
                      epoch=epoch, epochs=cfg.epochs_emb, loss=loss)
 
     def log_epoch(client, epoch, train_loss, val_loss):
@@ -1713,27 +1738,31 @@ def _train_client_backbones(
                         "use_amp": cfg.use_amp, "fast_gpu": cfg.fast_gpu,
                         "val_every": cfg.val_every, "quiet": cfg.quiet}
 
-    for cid, backbone in enumerate(backbones):
+    for index, (cid, backbone) in enumerate(zip(clients, backbones, strict=True)):
         if cfg.compile_backbone or shared_init is not None:
             # Copy weights and BN buffers into the existing tensors so strides and
             # Dynamo's parameter identities stay stable. Local training resets modes.
-            backbone.load_state_dict(states[cid])
+            backbone.load_state_dict(states[index])
             backbone.zero_grad(set_to_none=True)
         options = {
             **training_options,
             "training_forward": training_forward,
-            "epoch_callback": lambda epoch, loss, client=cid: report_epoch(client, epoch, loss),
+            "epoch_callback": lambda epoch, loss, client=index: report_epoch(client, epoch, loss),
         }
         if writer is not None:
             options["metrics_callback"] = lambda epoch, train, val, client=cid: log_epoch(client, epoch, train, val)
         if cfg.local_loss == "ce":
             cfg.info(f"\n--- Client {cid} (CE) ---")
-            train_embedder_ce(backbone, classifiers[cid], train_loaders[cid], val_loaders[cid], **options)
+            if backbone_classes is not None:
+                options["target_map"] = target_map
+            train_embedder_ce(backbone, classifiers[index], train_loaders[cid], val_loaders[cid], **options)
         else:
             cfg.info(f"\n--- Client {cid} (VPNCA) ---")
             counts = label_counts[cid]
             present_classes = np.flatnonzero(counts)
-            vpnca = VariationalProxyNCA(num_classes, cfg.embed_dim, **vpnca_options)
+            # Task 0 starts at label 0 and contains consecutive classes.
+            proxy_classes = num_classes if backbone_classes is None else len(backbone_classes)
+            vpnca = VariationalProxyNCA(proxy_classes, cfg.embed_dim, **vpnca_options)
             train_embedder_vpnca(
                 backbone, vpnca, train_loaders[cid], val_loaders[cid],
                 present_classes, int(counts.sum()), **options,
@@ -1741,7 +1770,7 @@ def _train_client_backbones(
             if record_local is not None:
                 record_local(cid, backbone, vpnca.export_gaussians(present_classes))
         if cfg.compile_backbone and shared_init is None:
-            states[cid] = _backbone_snapshot(backbone)
+            states[index] = _backbone_snapshot(backbone)
 
     if shared_init is not None:
         return None
@@ -1826,207 +1855,35 @@ def _evaluate_one_shot(backbone, head, test_loader, cfg):
     return one_shot_test_acc, one_shot_test_loss
 
 
-def _run(cfg: VCLConfig, *, writer=None) -> dict[str, Any]:
-    set_seed(cfg.seed)
-    device = cfg.device
-    pin_memory = torch.device(device).type == "cuda"
-    fast_cuda = cfg.fast_gpu and pin_memory
-
-    def make_backbone():
-        return MobileNetAttentionEmbedder(
-            cfg.embed_dim, cfg.backbone_trainable, in_channels=3, fix_bn=cfg.fix_bn,
+def _fit_client_features(cfg, Z, Y, num_classes, vpnca_options):
+    if cfg.fit_mode == "vi_diag":
+        return fit_feature_gaussians_vi_diag(Z, Y, num_classes, steps=cfg.num_svi_steps, lr=cfg.svi_lr, quiet=cfg.quiet)
+    if cfg.fit_mode == "moments_full":
+        return fit_feature_gaussians_fullrank(
+            Z, Y, num_classes, ridge=cfg.ridge, shrink=cfg.shrink, tied_cov=cfg.use_tied_cov
         )
-
-    def new_backbone():
-        model = make_backbone().to(device)
-        return model.to(memory_format=torch.channels_last) if fast_cuda else model
-
-    cfg.info(f"Using device: {device} | preset={cfg.preset} | fix_bn={cfg.fix_bn} | "
-          f"fix_dirichlet={cfg.fix_dirichlet} | kd_seen_only={cfg.kd_seen_only} | "
-          f"per_class_synth={cfg.per_class_synth} | debug={cfg.debug}")
-
-    train_ds, val_ds, test_ds, y_train_all, _in_ch, num_classes = build_medmnist(
-        cfg.dataset, data_root=cfg.data_root, **({"quiet": True} if cfg.quiet else {})
-    )
-    if cfg.debug:
-        train_ds = _make_debug_subset(
-            train_ds, max_samples=max(400, cfg.num_clients * 40), seed=cfg.seed, labels=y_train_all
+    if cfg.fit_mode == "vpnca_full":
+        steps = min(cfg.vpnca_post_steps, 10) if cfg.debug else cfg.vpnca_post_steps
+        return fit_feature_gaussians_vpnca_full(
+            Z, Y, num_classes, **vpnca_options, steps=steps, lr=cfg.vpnca_post_lr,
+            batch_size=cfg.batch_size, device=cfg.device, fast_gpu=cfg.fast_gpu,
         )
-        val_ds = _make_debug_subset(val_ds, max_samples=160, seed=cfg.seed)
-        test_ds = _make_debug_subset(test_ds, max_samples=240, seed=cfg.seed)
-    y_train_all = _extract_ds_labels(train_ds)
-    resident_train = _resident_images(train_ds, device) if cfg.fast_gpu and _has_raw_images(train_ds) else None
-    frozen = cfg.fed_mode == "frozen_shared"
-    resident_val = _resident_images(val_ds, device) if resident_train is not None and not frozen else None
+    raise ValueError("FIT_MODE must be 'vi_diag', 'moments_full' or 'vpnca_full'")
 
-    total_synth = int(cfg.per_class_synth * num_classes)
-    min_size = min(cfg.min_size, max(5, len(y_train_all) // (cfg.num_clients * 4))) if cfg.debug else cfg.min_size
 
-    # ---- partition train across clients ----
-    if cfg.partition_mode == "dirichlet":
-        tr_part = DirichletPartitioner(
-            y_train_all, cfg.num_clients, cfg.alpha,
-            min_size=min_size, seed=cfg.seed, fix_dirichlet=cfg.fix_dirichlet
-        )
-    elif cfg.partition_mode == "iid_uniform":
-        tr_part = IIDUniformPartitioner(num_samples=len(y_train_all), num_partitions=cfg.num_clients, seed=cfg.seed)
-    elif cfg.partition_mode == "iid_stratified":
-        tr_part = IIDStratifiedPartitioner(labels=y_train_all, num_partitions=cfg.num_clients, seed=cfg.seed)
-    else:
-        raise ValueError(f"Unknown PARTITION_MODE: {cfg.partition_mode}")
-
-    # split VAL across clients
-    val_idx_all = np.arange(len(val_ds))
-    val_splits = np.array_split(val_idx_all, cfg.num_clients)
-
-    client_tr_loaders, client_va_loaders = [], []
-    client_label_counts: list[np.ndarray] = []
-
-    for cid in range(cfg.num_clients):
-        tr_idx = tr_part.load_partition(cid)
-        va_idx = val_splits[cid].tolist()
-        if resident_train is not None:
-            loader_tr = ResidentBatches(
-                *resident_train, cfg.batch_size, indices=torch.as_tensor(tr_idx, dtype=torch.long, device=device),
-                balanced=not frozen, image_batches=True,
-            )
-            loader_va = None if resident_val is None else ResidentBatches(
-                *resident_val, cfg.batch_size, indices=torch.as_tensor(va_idx, dtype=torch.long, device=device),
-                image_batches=True,
-            )
-        elif frozen:
-            loader_tr = DataLoader(
-                Subset(train_ds, tr_idx), batch_size=cfg.batch_size,
-                num_workers=cfg.num_workers, pin_memory=pin_memory,
-            )
-            loader_va = None
-        else:
-            loader_tr, loader_va = make_client_loaders(
-                train_ds, val_ds, tr_idx, va_idx,
-                batch_size=cfg.batch_size, num_workers=cfg.num_workers, pin_memory=pin_memory,
-            )
-        client_tr_loaders.append(loader_tr)
-        client_va_loaders.append(loader_va)
-
-        counts = np.bincount(y_train_all[tr_idx], minlength=num_classes)
-        cfg.info(f"[Client {cid}] Train class distribution:", {i: int(c) for i, c in enumerate(counts) if c > 0})
-        client_label_counts.append(counts)
-
-    client_kl: dict[str, float] = {}
-    if cfg.print_kl:
-        global_counts = sum(client_label_counts)
-        global_freq = global_counts / max(1, global_counts.sum())
-        for cid, cnt in enumerate(client_label_counts):
-            freq = cnt / max(1, cnt.sum())
-            dkl = kl_div(freq, global_freq)
-            client_kl[str(cid)] = dkl
-            cfg.info(f"[Client {cid}] KL(freq || global) = {dkl:.6f}")
-
-    cfg.info(f"\nDataset: {cfg.dataset} | embed_dim={cfg.embed_dim} | num_classes={num_classes} | num_clients={cfg.num_clients} | "
-          f"alpha={cfg.alpha} | rounds={cfg.num_rounds} | partition={cfg.partition_mode}")
-    cfg.info(f"Local LR={cfg.lr_emb:g} | FIT_MODE={cfg.fit_mode} | head={'cosine' if cfg.use_cosine_head else 'linear'}")
-
-    # ---- Local training ----
-    vpnca_options = {
-        "mc_samples": cfg.vpnca_mc_samples,
-        "prior_std": cfg.resolved_vpnca_prior_std,
-        "init_sigma": cfg.vpnca_init_sigma,
-        "kl_weight": cfg.vpnca_kl_weight,
-        "scale": cfg.vpnca_scale,
-    }
-    agg: dict[int, list[tuple[torch.Tensor, torch.Tensor, int]]] = {c: [] for c in range(num_classes)}
-    client_gauss = [] if cfg.fed_mode == "fedavg" else None
-    drift_diagnostics = None
-
-    def store_upload(cid, gaussians):
-        mu, L = gaussians
-        if client_gauss is not None:
-            client_gauss.append(gaussians)
-        for c in np.flatnonzero(client_label_counts[cid]):
-            agg[c].append((mu[c].cpu(), L[c].cpu(), int(client_label_counts[cid][c])))
-
-    if cfg.fed_mode == "fedavg":
-        states = _train_client_backbones(
-            cfg, make_backbone, new_backbone, client_tr_loaders, client_va_loaders,
-            client_label_counts, num_classes, vpnca_options, writer=writer,
-        )
-        emit_progress(cfg.progress_events, "fedavg")
-        global_backbone = new_backbone()
-        _load_fedavg(global_backbone, states, device)
-    else:
-        global_backbone = new_backbone()
-
-    if cfg.fed_mode == "no_fedavg_drift":
-        init_state = _backbone_snapshot(global_backbone)
-        initial_parameters = _parameter_vector(global_backbone)
-        client_parameters = []
-        client0_state = None
-
-        def record_local(cid, backbone, gaussians):
-            nonlocal client0_state
-            store_upload(cid, gaussians)
-            # Keep these snapshots local to the diagnostics. The heads receive only class uploads.
-            client_parameters.append(_parameter_vector(backbone))
-            if cid == 0:
-                client0_state = _backbone_snapshot(backbone)
-
-        _train_client_backbones(
-            cfg, make_backbone, new_backbone, client_tr_loaders, client_va_loaders,
-            client_label_counts, num_classes, vpnca_options, writer=writer,
-            shared_init=(global_backbone, init_state), record_local=record_local,
-        )
-        global_backbone.load_state_dict(init_state)
-        drift_diagnostics = _drift_diagnostics(agg, initial_parameters, client_parameters)
-    elif frozen:
-        global_backbone.requires_grad_(False).eval()
-
-    emit_progress(cfg.progress_events, "gaussians")
-    if cfg.fit_mode != "local_vpnca":
-        for cid in range(cfg.num_clients):
-            feature_loader = client_tr_loaders[cid]
-            if cfg.fit_mode == "vpnca_full" and not frozen and isinstance(feature_loader, ResidentBatches):
-                feature_loader = ResidentBatches(
-                    feature_loader.x, feature_loader.y, cfg.batch_size,
-                    indices=feature_loader.indices, image_batches=True,
-                )
-            elif cfg.fit_mode == "vpnca_full" and not frozen:
-                # Traverse the underlying subset once so replacement sampling cannot omit rare classes.
-                feature_loader = DataLoader(
-                    feature_loader.dataset, batch_size=cfg.batch_size,
-                    num_workers=cfg.num_workers, pin_memory=pin_memory,
-                )
-            Zc, Yc = collect_embeddings(
-                global_backbone, feature_loader, normalize=True, device=device, use_amp=cfg.use_amp,
-                fast_gpu=cfg.fast_gpu
-            )
-            if cfg.fit_mode == "vi_diag":
-                mu, L = fit_feature_gaussians_vi_diag(Zc, Yc, num_classes, steps=cfg.num_svi_steps, lr=cfg.svi_lr, quiet=cfg.quiet)
-            elif cfg.fit_mode == "moments_full":
-                mu, L = fit_feature_gaussians_fullrank(
-                    Zc, Yc, num_classes, ridge=cfg.ridge, shrink=cfg.shrink, tied_cov=cfg.use_tied_cov
-                )
-            elif cfg.fit_mode == "vpnca_full":
-                steps = min(cfg.vpnca_post_steps, 10) if cfg.debug else cfg.vpnca_post_steps
-                mu, L = fit_feature_gaussians_vpnca_full(
-                    Zc, Yc, num_classes, **vpnca_options, steps=steps, lr=cfg.vpnca_post_lr,
-                    batch_size=cfg.batch_size, device=device, fast_gpu=cfg.fast_gpu,
-                )
-            else:
-                raise ValueError("FIT_MODE must be 'vi_diag', 'moments_full' or 'vpnca_full'")
-            store_upload(cid, (mu, L))
-
-    # ---- Prior ----
-    total_counts = np.zeros(num_classes, dtype=np.int64)
-    for cnt in client_label_counts:
-        total_counts += cnt
-    emp = torch.from_numpy(total_counts.astype(np.float32))
+def _mixed_class_prior(counts, cfg):
+    emp = torch.from_numpy(counts.astype(np.float32))
     emp = emp / max(1, emp.sum())
-    uniform = torch.full_like(emp, 1.0 / num_classes)
+    uniform = torch.full_like(emp, 1.0 / len(counts))
     prior = cfg.prior_mix_beta * emp + (1 - cfg.prior_mix_beta) * uniform
     prior = torch.clamp(prior, cfg.prior_floor, cfg.prior_cap)
     prior = prior / prior.sum()
-    cfg.info("Mixed class prior:", {i: f"{prior[i].item():.4f}" for i in range(num_classes)})
+    return prior
 
+
+def _fit_one_shot_head(cfg, agg, prior, client_gauss, num_classes, writer):
+    device = cfg.device
+    total_synth = int(cfg.per_class_synth * num_classes)
     # ---- One-shot synthetic loader ----
     synth_loader = make_synth_loader_weighted(
         agg, prior, total_synth, cfg.batch_size, device=device if cfg.fast_gpu else None,
@@ -2083,31 +1940,320 @@ def _run(cfg: VCLConfig, *, writer=None) -> dict[str, Any]:
             emit_progress(cfg.progress_events, "oneshot_head", epoch=ep, epochs=cfg.head_epochs,
                           loss=average)
 
-    # ---- Evaluate one-shot head on real test (all classes) ----
-    test_loader = _image_loader(test_ds, cfg, device)
+    return head
+
+
+def _fit_and_evaluate_one_shot(
+    cfg, global_backbone, agg, prior, client_gauss, num_classes, test_ds, writer, *, test_loader=None,
+):
+    head = _fit_one_shot_head(cfg, agg, prior, client_gauss, num_classes, writer)
+    if test_loader is None:
+        test_loader = _image_loader(test_ds, cfg, cfg.device)
     one_shot_test_acc, one_shot_test_loss = _evaluate_one_shot(global_backbone, head, test_loader, cfg)
     cfg.info(f"[One-shot Head EVAL] test_loss={one_shot_test_loss:.4f} test_acc={one_shot_test_acc:.2f}%")
     if writer is not None:
         writer.add_scalar("oneshot/test_acc", one_shot_test_acc, 0)
         writer.add_scalar("oneshot/test_loss", one_shot_test_loss, 0)
 
-    # ---- Continual learning evaluation ----
-    cl_result = run_continual_shared_head(
-        global_backbone=global_backbone,
-        agg=agg,
-        prior=prior,
-        val_ds=val_ds,
-        test_ds=test_ds,
-        num_classes=num_classes,
-        client_gauss=client_gauss,
-        cfg=cfg,
-        test_loader=test_loader,
-        writer=writer,
-    )
+    return head, one_shot_test_acc, one_shot_test_loss, test_loader
 
+
+@torch.no_grad()
+def _initialize_task_rows(head, agg, classes):
+    layer = head.fc if hasattr(head, "fc") else head
+    for c in classes:
+        if agg[c]:
+            mean = torch.stack([mu for mu, _, _ in agg[c]]).mean(0)
+            layer.weight[c].copy_(F.normalize(mean, dim=0))
+            if getattr(layer, "bias", None) is not None:
+                layer.bias[c].zero_()
+
+
+def _upload_task_features(
+    cfg, backbone, agg, seen_counts, train_ds, train_labels, partitions, resident_train,
+    task, classes, vpnca_options,
+):
+    participating = []
+    num_uploads = 0
+    device = cfg.device
+    current = np.isin(train_labels, classes)
+    for cid, partition in enumerate(partitions):
+        indices = partition[current[partition]]
+        if not indices.size:
+            continue
+        participating.append(cid)
+        if resident_train is not None:
+            loader = ResidentBatches(
+                *resident_train, cfg.batch_size, image_batches=True,
+                indices=torch.as_tensor(indices, dtype=torch.long, device=device),
+            )
+        else:
+            loader = DataLoader(
+                Subset(train_ds, indices), batch_size=cfg.batch_size, num_workers=cfg.num_workers,
+                pin_memory=torch.device(device).type == "cuda",
+            )
+        Z, Y = collect_embeddings(
+            backbone, loader, normalize=True, device=device, use_amp=cfg.use_amp, fast_gpu=cfg.fast_gpu,
+        )
+        task_ids = torch.as_tensor(classes, dtype=torch.long, device=Y.device)
+        local_labels = torch.searchsorted(task_ids, Y)
+        counts = local_labels.bincount(minlength=len(classes)).tolist()
+        mu, L = _fit_client_features(cfg, Z, local_labels, len(classes), vpnca_options)
+        for index, (c, count) in enumerate(zip(classes, counts, strict=True)):
+            if count:
+                agg[c].append((mu[index].cpu(), L[index].cpu(), count))
+                seen_counts[c] += count
+                num_uploads += 1
+    return {
+        "round": task + 1,
+        "task": task,
+        "classes": classes,
+        "participating_clients": participating,
+        "num_uploads": num_uploads,
+    }
+
+
+def _run(cfg: VCLConfig, *, writer=None) -> dict[str, Any]:
+    set_seed(cfg.seed)
+    device = cfg.device
+    pin_memory = torch.device(device).type == "cuda"
+    fast_cuda = cfg.fast_gpu and pin_memory
+
+    def make_backbone():
+        return MobileNetAttentionEmbedder(
+            cfg.embed_dim, cfg.backbone_trainable, in_channels=3, fix_bn=cfg.fix_bn,
+        )
+
+    def new_backbone():
+        model = make_backbone().to(device)
+        return model.to(memory_format=torch.channels_last) if fast_cuda else model
+
+    cfg.info(f"Using device: {device} | preset={cfg.preset} | fix_bn={cfg.fix_bn} | "
+          f"fix_dirichlet={cfg.fix_dirichlet} | kd_seen_only={cfg.kd_seen_only} | "
+          f"per_class_synth={cfg.per_class_synth} | debug={cfg.debug}")
+
+    train_ds, val_ds, test_ds, y_train_all, _in_ch, num_classes = build_medmnist(
+        cfg.dataset, data_root=cfg.data_root, **({"quiet": True} if cfg.quiet else {})
+    )
+    if cfg.debug:
+        train_ds = _make_debug_subset(
+            train_ds, max_samples=max(400, cfg.num_clients * 40), seed=cfg.seed, labels=y_train_all
+        )
+        val_ds = _make_debug_subset(val_ds, max_samples=160, seed=cfg.seed)
+        test_ds = _make_debug_subset(test_ds, max_samples=240, seed=cfg.seed)
+    y_train_all = _extract_ds_labels(train_ds)
+    resident_train = _resident_images(train_ds, device) if cfg.fast_gpu and _has_raw_images(train_ds) else None
+    frozen = cfg.fed_mode == "frozen_shared"
+    resident_val = _resident_images(val_ds, device) if resident_train is not None and not frozen else None
+
+    min_size = min(cfg.min_size, max(5, len(y_train_all) // (cfg.num_clients * 4))) if cfg.debug else cfg.min_size
+
+    # ---- partition train across clients ----
+    if cfg.partition_mode == "dirichlet":
+        tr_part = DirichletPartitioner(
+            y_train_all, cfg.num_clients, cfg.alpha,
+            min_size=min_size, seed=cfg.seed, fix_dirichlet=cfg.fix_dirichlet
+        )
+    elif cfg.partition_mode == "iid_uniform":
+        tr_part = IIDUniformPartitioner(num_samples=len(y_train_all), num_partitions=cfg.num_clients, seed=cfg.seed)
+    elif cfg.partition_mode == "iid_stratified":
+        tr_part = IIDStratifiedPartitioner(labels=y_train_all, num_partitions=cfg.num_clients, seed=cfg.seed)
+    else:
+        raise ValueError(f"Unknown PARTITION_MODE: {cfg.partition_mode}")
+
+    # split VAL across clients
+    val_idx_all = np.arange(len(val_ds))
+    val_splits = np.array_split(val_idx_all, cfg.num_clients)
+
+    strict = cfg.cl_protocol == "strict_no_leak"
+    task_splits = build_class_incremental_tasks(num_classes, cfg.num_tasks) if strict else None
+    backbone_classes = task_splits[0] if strict else None
+    participating = [] if strict else None
+    partitions = []
+    if strict:
+        task0_train = np.isin(y_train_all, backbone_classes)
+        task0_val = np.isin(_extract_ds_labels(val_ds), backbone_classes)
+
+    client_tr_loaders, client_va_loaders = [], []
+    client_label_counts: list[np.ndarray] = []
+
+    for cid in range(cfg.num_clients):
+        tr_idx = tr_part.load_partition(cid)
+        va_idx = val_splits[cid].tolist()
+        if strict:
+            partition = np.asarray(tr_idx, dtype=int)
+            partitions.append(partition)
+            tr_idx = partition[task0_train[partition]].tolist()
+            va_idx = [idx for idx in va_idx if task0_val[idx]]
+        counts = np.bincount(y_train_all[tr_idx], minlength=num_classes)
+        cfg.info(f"[Client {cid}] Train class distribution:", {i: int(c) for i, c in enumerate(counts) if c > 0})
+        client_label_counts.append(counts)
+        if strict and not tr_idx:
+            client_tr_loaders.append(None)
+            client_va_loaders.append(None)
+            continue
+        if strict:
+            participating.append(cid)
+        if resident_train is not None:
+            loader_tr = ResidentBatches(
+                *resident_train, cfg.batch_size, indices=torch.as_tensor(tr_idx, dtype=torch.long, device=device),
+                balanced=not frozen, image_batches=True,
+            )
+            loader_va = None if resident_val is None else ResidentBatches(
+                *resident_val, cfg.batch_size, indices=torch.as_tensor(va_idx, dtype=torch.long, device=device),
+                image_batches=True,
+            )
+        elif frozen:
+            loader_tr = DataLoader(
+                Subset(train_ds, tr_idx), batch_size=cfg.batch_size,
+                num_workers=cfg.num_workers, pin_memory=pin_memory,
+            )
+            loader_va = None
+        else:
+            loader_tr, loader_va = make_client_loaders(
+                train_ds, val_ds, tr_idx, va_idx,
+                batch_size=cfg.batch_size, num_workers=cfg.num_workers, pin_memory=pin_memory,
+            )
+        client_tr_loaders.append(loader_tr)
+        client_va_loaders.append(loader_va)
+
+    if strict and not participating:
+        raise RuntimeError("No clients have Task 0 training examples")
+
+    client_kl: dict[str, float] = {}
+    if cfg.print_kl:
+        global_counts = sum(client_label_counts)
+        global_freq = global_counts / max(1, global_counts.sum())
+        for cid, cnt in enumerate(client_label_counts):
+            freq = cnt / max(1, cnt.sum())
+            dkl = kl_div(freq, global_freq)
+            client_kl[str(cid)] = dkl
+            cfg.info(f"[Client {cid}] KL(freq || global) = {dkl:.6f}")
+
+    cfg.info(f"\nDataset: {cfg.dataset} | embed_dim={cfg.embed_dim} | num_classes={num_classes} | num_clients={cfg.num_clients} | "
+          f"alpha={cfg.alpha} | rounds={cfg.num_rounds} | partition={cfg.partition_mode}")
+    cfg.info(f"Local LR={cfg.lr_emb:g} | FIT_MODE={cfg.fit_mode} | head={'cosine' if cfg.use_cosine_head else 'linear'}")
+
+    # ---- Local training ----
+    vpnca_options = {
+        "mc_samples": cfg.vpnca_mc_samples,
+        "prior_std": cfg.resolved_vpnca_prior_std,
+        "init_sigma": cfg.vpnca_init_sigma,
+        "kl_weight": cfg.vpnca_kl_weight,
+        "scale": cfg.vpnca_scale,
+    }
+    agg: dict[int, list[tuple[torch.Tensor, torch.Tensor, int]]] = {c: [] for c in range(num_classes)}
+    client_gauss = [] if cfg.fed_mode == "fedavg" and not strict else None
+    seen_counts = np.zeros(num_classes, dtype=np.int64)
+    task_upload_rounds = []
+
+    def upload_task(task, classes):
+        task_upload_rounds.append(_upload_task_features(
+            cfg, global_backbone, agg, seen_counts, train_ds, y_train_all,
+            partitions, resident_train, task, classes, vpnca_options,
+        ))
+    drift_diagnostics = None
+
+    def store_upload(cid, gaussians):
+        mu, L = gaussians
+        if client_gauss is not None:
+            client_gauss.append(gaussians)
+        for c in np.flatnonzero(client_label_counts[cid]):
+            agg[c].append((mu[c].cpu(), L[c].cpu(), int(client_label_counts[cid][c])))
+
+    if cfg.fed_mode == "fedavg":
+        states = _train_client_backbones(
+            cfg, make_backbone, new_backbone, client_tr_loaders, client_va_loaders,
+            client_label_counts, num_classes, vpnca_options, writer=writer,
+            participating=participating, backbone_classes=backbone_classes,
+        )
+        emit_progress(cfg.progress_events, "fedavg")
+        global_backbone = new_backbone()
+        _load_fedavg(global_backbone, states, device)
+    else:
+        global_backbone = new_backbone()
+
+    if cfg.fed_mode == "no_fedavg_drift":
+        init_state = _backbone_snapshot(global_backbone)
+        initial_parameters = _parameter_vector(global_backbone)
+        client_parameters = []
+        client0_state = None
+
+        def record_local(cid, backbone, gaussians):
+            nonlocal client0_state
+            store_upload(cid, gaussians)
+            # Keep these snapshots local to the diagnostics. The heads receive only class uploads.
+            client_parameters.append(_parameter_vector(backbone))
+            if cid == 0:
+                client0_state = _backbone_snapshot(backbone)
+
+        _train_client_backbones(
+            cfg, make_backbone, new_backbone, client_tr_loaders, client_va_loaders,
+            client_label_counts, num_classes, vpnca_options, writer=writer,
+            shared_init=(global_backbone, init_state), record_local=record_local,
+        )
+        global_backbone.load_state_dict(init_state)
+        drift_diagnostics = _drift_diagnostics(agg, initial_parameters, client_parameters)
+    elif frozen or strict:
+        global_backbone.requires_grad_(False).eval()
+
+    if not strict:
+        emit_progress(cfg.progress_events, "gaussians")
+        if cfg.fit_mode != "local_vpnca":
+            for cid in range(cfg.num_clients):
+                feature_loader = client_tr_loaders[cid]
+                if cfg.fit_mode == "vpnca_full" and not frozen and isinstance(feature_loader, ResidentBatches):
+                    feature_loader = ResidentBatches(
+                        feature_loader.x, feature_loader.y, cfg.batch_size,
+                        indices=feature_loader.indices, image_batches=True,
+                    )
+                elif cfg.fit_mode == "vpnca_full" and not frozen:
+                    # Traverse the underlying subset once so replacement sampling cannot omit rare classes.
+                    feature_loader = DataLoader(
+                        feature_loader.dataset, batch_size=cfg.batch_size,
+                        num_workers=cfg.num_workers, pin_memory=pin_memory,
+                    )
+                Zc, Yc = collect_embeddings(
+                    global_backbone, feature_loader, normalize=True, device=device, use_amp=cfg.use_amp,
+                    fast_gpu=cfg.fast_gpu
+                )
+                mu, L = _fit_client_features(cfg, Zc, Yc, num_classes, vpnca_options)
+                store_upload(cid, (mu, L))
+
+        # ---- Prior ----
+        total_counts = np.zeros(num_classes, dtype=np.int64)
+        for cnt in client_label_counts:
+            total_counts += cnt
+        prior = _mixed_class_prior(total_counts, cfg)
+        cfg.info("Mixed class prior:", {i: f"{prior[i].item():.4f}" for i in range(num_classes)})
+
+    if strict:
+        test_loader = _image_loader(test_ds, cfg, device)
+        cl_result = run_continual_shared_head(
+            global_backbone, agg, None, val_ds, test_ds, num_classes, None, cfg,
+            test_loader=test_loader, writer=writer, task_splits=task_splits,
+            upload_task=upload_task, seen_counts=seen_counts,
+        )
+        prior = _mixed_class_prior(seen_counts, cfg)
+        with torch.random.fork_rng(devices=[torch.device(device)] if pin_memory else []):
+            head, one_shot_test_acc, one_shot_test_loss, test_loader = _fit_and_evaluate_one_shot(
+                cfg, global_backbone, agg, prior, None, num_classes, test_ds, writer,
+                test_loader=test_loader,
+            )
+    else:
+        head, one_shot_test_acc, one_shot_test_loss, test_loader = _fit_and_evaluate_one_shot(
+            cfg, global_backbone, agg, prior, client_gauss, num_classes, test_ds, writer,
+        )
+        cl_result = run_continual_shared_head(
+            global_backbone=global_backbone, agg=agg, prior=prior, val_ds=val_ds, test_ds=test_ds,
+            num_classes=num_classes, client_gauss=client_gauss, cfg=cfg, test_loader=test_loader, writer=writer,
+        )
+
+    # ---- Final metrics ----
+    communication_rounds = len(task_splits) if strict else 1
     overall = cl_result["overall_test_acc"] if cl_result else one_shot_test_acc
     if writer is not None:
-        final_metrics = {"overall_test_acc": overall}
+        final_metrics = {"overall_test_acc": overall, "communication_rounds": communication_rounds}
         final_step = cfg.num_tasks - 1
         if cl_result is not None:
             final_step = len(cl_result["task_splits"]) - 1
@@ -2143,6 +2289,13 @@ def _run(cfg: VCLConfig, *, writer=None) -> dict[str, Any]:
         "preset": cfg.preset,
         "config": cfg.to_dict(),
         "client_kl": client_kl,
+        "communication_rounds": communication_rounds,
+        **({"k5_protocol": {
+            "communication_rounds": communication_rounds,
+            "backbone_train_classes": backbone_classes,
+            "round0_participating_clients": participating,
+            "task_upload_rounds": task_upload_rounds,
+        }} if strict else {}),
         **({"k1_drift_diagnostics": drift_diagnostics} if drift_diagnostics is not None else {}),
         "one_shot_test_loss": float(one_shot_test_loss),
         "one_shot_test_acc": float(one_shot_test_acc),
