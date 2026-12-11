@@ -210,11 +210,13 @@ def _build_target_map(active_classes: list[int], num_classes: int, device: str) 
 
 
 @torch.no_grad()
-def _cached_test_embeddings(backbone: nn.Module, test_loader, cfg: BaselineConfig) -> tuple[torch.Tensor, torch.Tensor]:
+def _cached_test_embeddings(
+    backbone: nn.Module, test_loader, cfg: BaselineConfig, *, normalize: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
     return vcl.collect_embeddings(
         backbone,
         test_loader,
-        normalize=True,
+        normalize=normalize,
         device=cfg.device,
         use_amp=cfg.use_amp,
         fast_gpu=cfg.fast_gpu,
@@ -247,20 +249,25 @@ def _eval_linear_overall(
     cache: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[float, float]:
     if cache is None:
-        cache = _cached_test_embeddings(backbone, test_loader, cfg)
+        cache = _cached_test_embeddings(backbone, test_loader, cfg, normalize=False)
     z, y = cache
     head.eval()
     dtype = vcl._amp_dtype(cfg.device, cfg.use_amp, cfg.fast_gpu)
     tot, cor, loss_sum = 0, 0, 0.0
+    target_map = None
     for idx in torch.arange(y.numel(), device=y.device).split(cfg.batch_size):
         with vcl._autocast(dtype):
             logits = head(z[idx])
             masked = vcl.mask_logits_to_classes(logits, seen_classes)
-            loss = F.cross_entropy(logits[:, seen_classes], y[idx]) if len(seen_classes) == logits.shape[1] else None
+            if target_map is None:
+                target_map = _build_target_map(seen_classes, logits.shape[1], str(y.device))
+            mapped_y = target_map[y[idx]]
+            valid = mapped_y >= 0
+            loss = F.cross_entropy(logits[valid][:, seen_classes], mapped_y[valid]) if valid.any() else None
         tot += idx.numel()
         cor += int((masked.argmax(1) == y[idx]).sum().item())
         if loss is not None:
-            loss_sum += float(loss.item()) * idx.numel()
+            loss_sum += float(loss.item()) * int(valid.sum().item())
     acc = 100.0 * cor / max(1, tot)
     avg_loss = loss_sum / max(1, tot)
     return acc, avg_loss
@@ -359,7 +366,7 @@ def _non_cl_summary(
     baseline_info: dict[str, Any],
 ) -> dict[str, Any]:
     all_classes = list(range(num_classes))
-    cache = _cached_test_embeddings(backbone, test_loader, cfg)
+    cache = _cached_test_embeddings(backbone, test_loader, cfg, normalize=False)
     overall_acc, overall_loss = _eval_linear_overall(backbone, head, test_loader, all_classes, cfg, cache=cache)
     cil_accs = [_eval_linear_on_cache(head, cache, cls_ids, all_classes, cfg) for cls_ids in task_splits]
     til_accs = [_eval_linear_on_cache(head, cache, cls_ids, cls_ids, cfg) for cls_ids in task_splits]
@@ -499,7 +506,7 @@ def _baseline_sequential_ce(
             epoch_callback=on_epoch,
         )
         seen_classes = active_classes
-        cache = _cached_test_embeddings(backbone, test_loader, cfg)
+        cache = _cached_test_embeddings(backbone, test_loader, cfg, normalize=False)
         for eval_id in range(task_id + 1):
             eval_cls = task_splits[eval_id]
             cil_mat[task_id, eval_id] = _eval_linear_on_cache(head, cache, eval_cls, seen_classes, cfg)
@@ -620,15 +627,16 @@ def _baseline_icarl(
             raise AssertionError(f"iCaRL exemplar count {total_exemplars} exceeds budget {memory_budget}")
 
         prototypes = _compute_nme_prototypes(backbone, train_ds, resident_train, exemplars, seen_classes, cfg)
-        cache = _cached_test_embeddings(backbone, test_loader, cfg)
+        raw_cache = _cached_test_embeddings(backbone, test_loader, cfg, normalize=False)
+        norm_cache = (F.normalize(raw_cache[0], p=2, dim=1), raw_cache[1])
         for eval_id in range(task_id + 1):
             eval_cls = task_splits[eval_id]
-            cil_mat[task_id, eval_id] = _eval_nme_on_cache(prototypes, cache, eval_cls, seen_classes)
-            til_mat[task_id, eval_id] = _eval_nme_on_cache(prototypes, cache, eval_cls, eval_cls)
+            cil_mat[task_id, eval_id] = _eval_nme_on_cache(prototypes, norm_cache, eval_cls, seen_classes)
+            til_mat[task_id, eval_id] = _eval_nme_on_cache(prototypes, norm_cache, eval_cls, eval_cls)
         cfg.progress("cl_task", task=task_id + 1, num_tasks=num_tasks)
 
-    overall_acc = _eval_nme_on_cache(prototypes, cache, seen_classes, seen_classes)
-    linear_acc, linear_loss = _eval_linear_overall(backbone, head, test_loader, seen_classes, cfg, cache=cache)
+    overall_acc = _eval_nme_on_cache(prototypes, norm_cache, seen_classes, seen_classes)
+    linear_acc, linear_loss = _eval_linear_overall(backbone, head, test_loader, seen_classes, cfg, cache=raw_cache)
     cil = vcl.compute_cl_metrics(cil_mat)
     til = vcl.compute_cl_metrics(til_mat)
     return {

@@ -1615,3 +1615,49 @@ def test_step3_joint_oracle_and_resume_mismatch(monkeypatch, tmp_path):
             "--output-dir", str(tmp_path), "--quiet", "--resume",
         ]))
 
+
+def test_step3_linear_eval_matches_unnormalized_backbone_forward():
+    class LargeNormBackbone(nn.Module):
+        def forward(self, x):
+            # Output ||z||_2 = 20 >= 16: x[:, 0, 0, 0] > 0 -> [20, 0, 0, 0], else [0, 20, 0, 0]
+            pos = (x[:, 0, 0, 0] > 0).float()
+            return torch.stack([20.0 * pos, 20.0 * (1.0 - pos), torch.zeros_like(pos), torch.zeros_like(pos)], dim=1)
+
+    backbone = LargeNormBackbone()
+    head = vcl.CEClassifier(4, 2)
+    with torch.no_grad():
+        head.fc.weight.zero_()
+        head.fc.weight[0, 0] = 1.0
+        head.fc.weight[1, 1] = 1.0
+        head.fc.bias.copy_(torch.tensor([0.0, 4.0]))
+
+    x = torch.cat([torch.ones(4, 3, 2, 2), -torch.ones(4, 3, 2, 2)], dim=0)
+    y = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long)
+    loader = DataLoader(TensorDataset(x, y), batch_size=4, shuffle=False)
+    cfg = baselines.BaselineConfig.from_args(baseline="joint", num_tasks=2, batch_size=4, device="cpu", quiet=True)
+
+    with torch.no_grad():
+        direct_logits = head(backbone(x))
+        # Sanity check: L2-normalizing flips class 0 predictions to class 1 due to bias=4.0
+        norm_logits = head(F.normalize(backbone(x), p=2, dim=1))
+        assert (norm_logits.argmax(1) == 1).all()
+        expected_acc = 100.0 * float((direct_logits.argmax(1) == y).sum().item()) / float(y.numel())
+        expected_loss = float(F.cross_entropy(direct_logits, y).item())
+
+    acc, loss = baselines._eval_linear_overall(backbone, head, loader, [0, 1], cfg)
+    assert acc == pytest.approx(expected_acc)
+    assert loss == pytest.approx(expected_loss)
+
+    cache = baselines._cached_test_embeddings(backbone, loader, cfg)
+    assert baselines._eval_linear_on_cache(head, cache, [0], [0, 1], cfg) == pytest.approx(100.0)
+    assert baselines._eval_linear_on_cache(head, cache, [1], [0, 1], cfg) == pytest.approx(100.0)
+
+    summary = baselines._non_cl_summary(
+        backbone, head, loader, [[0], [1]], 2, cfg,
+        communication_rounds=0,
+        baseline_info={"baseline": "joint", "setting": "centralized", "cl_applicable": False, "memory_budget": 0},
+    )
+    assert summary["overall_test_acc"] == pytest.approx(expected_acc)
+    assert summary["one_shot_test_loss"] == pytest.approx(expected_loss)
+    assert summary["class_il"]["avg_acc"] == pytest.approx(100.0)
+
