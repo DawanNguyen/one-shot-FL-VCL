@@ -1,20 +1,22 @@
+import json
 import math
 import os
 import random
 import sys
-from dataclasses import dataclass, asdict
-from typing import Tuple, List, Dict, Optional, Any
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass
+from typing import Any
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, TensorDataset, Subset, WeightedRandomSampler
+from torch.utils.data import DataLoader, Subset, TensorDataset, WeightedRandomSampler
 from tqdm import tqdm
 
 try:
     from torchvision import transforms as T
-    from torchvision.models import mobilenet_v2, MobileNet_V2_Weights
+    from torchvision.models import MobileNet_V2_Weights, mobilenet_v2
 except ImportError:  # pragma: no cover - allows CPU-only unit tests without torchvision
     T = None
     mobilenet_v2 = None
@@ -146,10 +148,14 @@ class VCLConfig:
     fix_dirichlet: bool = True
     kd_seen_only: bool = True
     use_amp: bool = False
+    fast_gpu: bool = False
+    quiet: bool = False
+    progress_events: bool = False
+    val_every: int | None = None
     debug: bool = False
     local_loss: str = "ce"
     vpnca_mc_samples: int = 5
-    vpnca_prior_std: Optional[float] = None
+    vpnca_prior_std: float | None = None
     vpnca_init_sigma: float = 0.05
     vpnca_kl_weight: float = 1.0
     vpnca_scale: float = 1.0
@@ -200,13 +206,74 @@ class VCLConfig:
             return 1 / math.sqrt(self.embed_dim)
         return float(self.vpnca_prior_std)
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {**asdict(self), "vpnca_prior_std": self.resolved_vpnca_prior_std}
+    @property
+    def resolved_val_every(self) -> int:
+        interval = int(not self.fast_gpu) if self.val_every is None else self.val_every
+        if type(interval) is not int or interval < 0:
+            raise ValueError("val_every must be a nonnegative integer")
+        return interval
+
+    def progress(self, event, **fields):
+        emit_progress(self.progress_events, event, **fields)
+
+    def info(self, *args):
+        if not self.quiet:
+            print(*args)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "vpnca_prior_std": self.resolved_vpnca_prior_std,
+                "val_every": self.resolved_val_every}
 
 
 # =========================================================
 # Utils
 # =========================================================
+def emit_progress(enabled, event, **fields):
+    if enabled:
+        print("@@PROGRESS " + json.dumps({"event": event, **fields}, separators=(",", ":")),
+              flush=True)
+
+
+def _tqdm(iterable, description, quiet=False):
+    return tqdm(iterable, desc=description, ncols=0, leave=False,
+                disable=quiet or not sys.stderr.isatty())
+
+
+def _amp_dtype(device, use_amp=False, fast_gpu=False):
+    if torch.device(device).type != "cuda":
+        return None
+    if fast_gpu:
+        with torch.cuda.device(device):
+            if torch.cuda.is_bf16_supported(including_emulation=False):
+                return torch.bfloat16
+    return torch.float16 if use_amp or fast_gpu else None
+
+
+def _autocast(dtype):
+    return torch.autocast("cuda", dtype=dtype or torch.float16, enabled=dtype is not None)
+
+
+def _grad_scaler(dtype):
+    return torch.amp.GradScaler("cuda") if dtype == torch.float16 else None
+
+
+def _adamw(params, *, device, fast_gpu=False, **kwargs):
+    params = list(params)
+    if fast_gpu and torch.device(device).type == "cuda":
+        try:
+            return torch.optim.AdamW(params, fused=True, **kwargs)
+        except (TypeError, RuntimeError, ValueError):
+            pass
+    return torch.optim.AdamW(params, **kwargs)
+
+
+def _epoch_loss(total, count, context):
+    value = float(total) / max(1, count)
+    if not math.isfinite(value):
+        raise FloatingPointError(f"Nonfinite {context} loss")
+    return value
+
+
 def set_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
@@ -227,11 +294,10 @@ def kl_div(p: np.ndarray, q: np.ndarray, eps=1e-12) -> float:
 
 def cycle_loader(loader):
     while True:
-        for batch in loader:
-            yield batch
+        yield from loader
 
 
-def mask_logits_to_classes(logits: torch.Tensor, class_ids: List[int]) -> torch.Tensor:
+def mask_logits_to_classes(logits: torch.Tensor, class_ids: list[int]) -> torch.Tensor:
     """Set excluded logits to -inf while preserving global class indices.
 
     An empty selection or any ID outside [0, number of classes) raises ValueError.
@@ -255,7 +321,7 @@ def distill_kl(student_logits: torch.Tensor, teacher_logits: torch.Tensor, T: fl
 def compute_replay_kd_loss(
     student_logits: torch.Tensor,
     teacher_logits: torch.Tensor,
-    seen_classes: List[int],
+    seen_classes: list[int],
     T: float,
     kd_seen_only: bool = True,
 ) -> torch.Tensor:
@@ -268,10 +334,19 @@ def compute_replay_kd_loss(
 # =========================================================
 # Data: MedMNIST
 # =========================================================
-def build_medmnist(name: str, data_root: str = "./data"):
+def build_medmnist(name: str, data_root: str = "./data", *, quiet=False):
     if T is None:
         raise ImportError("torchvision is required to build MedMNIST transforms.")
-    from medmnist import INFO, TissueMNIST, PathMNIST, OrganAMNIST, OrganSMNIST, OCTMNIST, DermaMNIST, BloodMNIST
+    from medmnist import (
+        INFO,
+        OCTMNIST,
+        BloodMNIST,
+        DermaMNIST,
+        OrganAMNIST,
+        OrganSMNIST,
+        PathMNIST,
+        TissueMNIST,
+    )
 
     name = name.lower()
     info = INFO[name]
@@ -287,7 +362,8 @@ def build_medmnist(name: str, data_root: str = "./data"):
 
     n_channels = info["n_channels"]
     n_classes = len(info["label"])
-    print(f"MedMNIST={name}, in_ch={n_channels}, num_classes={n_classes}")
+    if not quiet:
+        print(f"MedMNIST={name}, in_ch={n_channels}, num_classes={n_classes}")
 
     channel_transforms = [T.Grayscale(num_output_channels=3)] if n_channels == 1 else []
 
@@ -304,15 +380,6 @@ def build_medmnist(name: str, data_root: str = "./data"):
     val_ds = DataClass(split="val", transform=te_transform, download=True, root=data_root)
     test_ds = DataClass(split="test", transform=te_transform, download=True, root=data_root)
 
-    def _extract_labels(ds):
-        ys = []
-        for i in range(len(ds)):
-            y = ds[i][1]
-            if np.ndim(y) > 0:
-                y = y[0]
-            ys.append(int(y))
-        return np.array(ys, dtype=int)
-
     y_train = _extract_labels(train_ds)
     return train_ds, val_ds, test_ds, y_train, n_channels, n_classes
 
@@ -326,7 +393,7 @@ class IIDUniformPartitioner:
         self.num_partitions = int(num_partitions)
         self.seed = seed
 
-    def load_partition(self, cid: int) -> List[int]:
+    def load_partition(self, cid: int) -> list[int]:
         rng = np.random.default_rng(self.seed)
         indices = np.arange(self.num_samples)
         rng.shuffle(indices)
@@ -341,7 +408,7 @@ class IIDStratifiedPartitioner:
         self.seed = seed
         self.classes = np.unique(self.labels)
 
-    def load_partition(self, cid: int) -> List[int]:
+    def load_partition(self, cid: int) -> list[int]:
         rng = np.random.default_rng(self.seed)
         indices_by_c = {c: np.where(self.labels == c)[0] for c in self.classes}
         for c in self.classes:
@@ -376,11 +443,11 @@ class DirichletPartitioner:
         self.fix_dirichlet = bool(fix_dirichlet)
         self.max_retries = int(max_retries)
         self.classes = np.unique(self.labels)
-        self._buckets: Optional[List[List[int]]] = None
+        self._buckets: list[list[int]] | None = None
         if self.fix_dirichlet:
             self._buckets = self._build_fixed_buckets()
 
-    def _build_fixed_buckets(self) -> List[List[int]]:
+    def _build_fixed_buckets(self) -> list[list[int]]:
         if len(self.labels) < self.num_partitions * self.min_size:
             raise ValueError(
                 f"Cannot partition {len(self.labels)} samples into {self.num_partitions} "
@@ -390,7 +457,7 @@ class DirichletPartitioner:
         indices_by_c = {c: np.where(self.labels == c)[0] for c in self.classes}
 
         for _ in range(self.max_retries):
-            buckets: List[List[int]] = [[] for _ in range(self.num_partitions)]
+            buckets: list[list[int]] = [[] for _ in range(self.num_partitions)]
             for c in self.classes:
                 idx = indices_by_c[c].copy()
                 rng.shuffle(idx)
@@ -416,7 +483,7 @@ class DirichletPartitioner:
             f"across {self.num_partitions} clients (alpha={self.alpha}) after {self.max_retries} retries."
         )
 
-    def load_partition(self, cid: int) -> List[int]:
+    def load_partition(self, cid: int) -> list[int]:
         if self.fix_dirichlet:
             assert self._buckets is not None
             return list(self._buckets[cid])
@@ -461,7 +528,7 @@ class MobileNetAttentionEmbedder(nn.Module):
         backbone_trainable: bool = True,
         in_channels: int = 3,
         fix_bn: bool = False,
-        base_model: Optional[nn.Module] = None,
+        base_model: nn.Module | None = None,
         pretrained: bool = True,
     ):
         super().__init__()
@@ -598,11 +665,25 @@ class CEClassifier(nn.Module):
 # =========================================================
 # Heads (server)
 # =========================================================
+@contextmanager
+def _proxy_precision(device):
+    with torch.autocast(device.type, enabled=False):
+        if device.type != "cuda":
+            yield
+            return
+        precision = torch.get_float32_matmul_precision()
+        torch.set_float32_matmul_precision("highest")
+        try:
+            yield
+        finally:
+            torch.set_float32_matmul_precision(precision)
+
+
 class VariationalProxyNCA(nn.Module):
     """Cosine classifier with a full-covariance Gaussian proxy per class."""
     def __init__(
         self, num_classes: int, embed_dim: int, mc_samples: int = 5,
-        prior_std: Optional[float] = None, init_sigma: float = 0.05,
+        prior_std: float | None = None, init_sigma: float = 0.05,
         kl_weight: float = 1.0, scale: float = 1.0, min_diag: float = 1e-4,
     ):
         super().__init__()
@@ -657,7 +738,7 @@ class VariationalProxyNCA(nn.Module):
             return self._kl(self.mu.float()[classes], self.scale_tril()[classes])
 
     def forward(self, z, y, present_classes, num_client_samples):
-        with torch.autocast(z.device.type, enabled=False):
+        with _proxy_precision(z.device):
             z_hat = F.normalize(z.float(), dim=-1)
             mu, L = self.mu.float(), self.scale_tril()
             eps = torch.randn(
@@ -674,14 +755,14 @@ class VariationalProxyNCA(nn.Module):
             )
 
     def eval_loss(self, z, y):
-        with torch.autocast(z.device.type, enabled=False):
+        with _proxy_precision(z.device):
             logits = self.scale * (
                 F.normalize(z.float(), dim=-1) @ F.normalize(self.mu.float(), dim=-1).T
             )
             return F.cross_entropy(logits, y.reshape(-1))
 
     @torch.no_grad()
-    def export_gaussians(self, present_classes) -> Tuple[torch.Tensor, torch.Tensor]:
+    def export_gaussians(self, present_classes) -> tuple[torch.Tensor, torch.Tensor]:
         classes = self._class_ids(present_classes)
         L = self.scale_tril()
         means = torch.zeros_like(self.mu, dtype=torch.float32)
@@ -717,7 +798,7 @@ class LinearHead(nn.Module):
         return self.fc(z)
 
 
-def make_head(num_classes: int, cfg: Optional[VCLConfig] = None) -> nn.Module:
+def make_head(num_classes: int, cfg: VCLConfig | None = None) -> nn.Module:
     embed_dim = cfg.embed_dim if cfg is not None else EMBED_DIM
     use_cosine = cfg.use_cosine_head if cfg is not None else USE_COSINE_HEAD
     cos_s = cfg.cos_s if cfg is not None else COS_S
@@ -730,6 +811,61 @@ def make_head(num_classes: int, cfg: Optional[VCLConfig] = None) -> nn.Module:
 # =========================================================
 # Data loaders per client
 # =========================================================
+def _resize_normalize(images):
+    images = images.float().div_(255)
+    if images.shape[1] == 1:
+        images = images.expand(-1, 3, -1, -1)
+    images = F.interpolate(images, size=(224, 224), mode="bilinear",
+                           align_corners=False, antialias=True)
+    images.sub_(0.5).div_(0.5)
+    if images.is_cuda:
+        images = images.contiguous(memory_format=torch.channels_last)
+    return images
+
+
+def _resident_images(ds, device):
+    if isinstance(ds, Subset):
+        images, labels = _resident_images(ds.dataset, "cpu")
+        index = torch.as_tensor(ds.indices, dtype=torch.long)
+        return images[index].to(device), labels[index].to(device)
+    images = torch.as_tensor(ds.imgs)
+    images = images.unsqueeze(1) if images.ndim == 3 else images.permute(0, 3, 1, 2)
+    return images.contiguous().to(device), torch.as_tensor(_extract_ds_labels(ds), device=device)
+
+
+class ResidentBatches:
+    def __init__(self, x, y, batch_size, *, indices=None, shuffle=False, balanced=False,
+                 image_batches=False):
+        self.x, self.y = x, y
+        self.batch_size = batch_size
+        self.indices = indices
+        self.shuffle = shuffle
+        self.image_batches = image_batches
+        self.weights = None
+        if balanced:
+            labels = y[indices]
+            self.weights = 1 / (labels.bincount()[labels] + 1e-6)
+
+    def __len__(self):
+        count = len(self.y) if self.indices is None else len(self.indices)
+        return math.ceil(count / self.batch_size)
+
+    def __iter__(self):
+        count = len(self.y) if self.indices is None else len(self.indices)
+        if self.weights is not None:
+            order = torch.multinomial(self.weights, count, replacement=True)
+        elif self.shuffle:
+            order = torch.randperm(count, device=self.y.device)
+        else:
+            order = torch.arange(count, device=self.y.device)
+        if self.indices is not None:
+            order = self.indices[order]
+        for index in order.split(self.batch_size):
+            if index.numel():
+                x = self.x[index]
+                yield (_resize_normalize(x) if self.image_batches else x), self.y[index]
+
+
 def make_client_loaders(
     train_ds,
     val_ds,
@@ -742,10 +878,7 @@ def make_client_loaders(
     tr_subset = Subset(train_ds, train_idx)
     va_subset = Subset(val_ds, val_idx)
 
-    labels = np.array([
-        int(train_ds[i][1] if np.ndim(train_ds[i][1]) == 0 else train_ds[i][1][0])
-        for i in train_idx
-    ])
+    labels = _extract_ds_labels(tr_subset)
     num_classes = int(labels.max()) + 1
     class_counts = np.bincount(labels, minlength=num_classes)
     weights = 1.0 / (class_counts[labels] + 1e-6)
@@ -768,132 +901,108 @@ def make_client_loaders(
 # Local training (CE)
 # =========================================================
 def train_embedder_ce(
-    backbone: nn.Module,
-    clf: nn.Module,
-    train_loader,
-    val_loader,
-    epochs: int = EPOCHS_EMB,
-    lr: float = LR_EMB,
-    device: str = DEVICE,
-    use_amp: bool = False,
+    backbone, clf, train_loader, val_loader, epochs=EPOCHS_EMB, lr=LR_EMB,
+    device=DEVICE, use_amp=False, *, fast_gpu=False, val_every=None, quiet=False,
+    epoch_callback=None,
 ):
-    backbone.to(device)
-    clf.to(device)
+    def cross_entropy(z, y):
+        return F.cross_entropy(clf(z), y)
 
-    amp_enabled = bool(use_amp and str(device).startswith("cuda"))
-    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
-
-    params = list(backbone.parameters()) + list(clf.parameters())
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
-
-    best_val = float("inf")
-
-    for ep in range(1, epochs + 1):
-        backbone.train()
-        clf.train()
-        loss_accum = 0.0
-        n = 0
-        pbar = tqdm(train_loader, desc=f"Train CE ep={ep}", ncols=0, leave=False)
-        for x, y in pbar:
-            x = x.to(device, non_blocking=True)
-            y = y.to(device, non_blocking=True).view(-1).long()
-
-            opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-                z = backbone(x)
-                logits = clf(z)
-                loss = F.cross_entropy(logits, y)
-
-            if amp_enabled:
-                scaler.scale(loss).backward()
-                scaler.step(opt)
-                scaler.update()
-            else:
-                loss.backward()
-                opt.step()
-
-            bs = x.size(0)
-            loss_accum += loss.item() * bs
-            n += bs
-            pbar.set_postfix(loss=f"{loss_accum / max(1, n):.4f}")
-        print(f"[Local train] ep={ep} loss={loss_accum / max(1, n):.4f}")
-
-        backbone.eval()
-        clf.eval()
-        val_loss = 0.0
-        m = 0
-        with torch.no_grad():
-            for x, y in val_loader:
-                x = x.to(device, non_blocking=True)
-                y = y.to(device, non_blocking=True).view(-1).long()
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-                    z = backbone(x)
-                    logits = clf(z)
-                    val = F.cross_entropy(logits, y).item()
-                bs = x.size(0)
-                val_loss += val * bs
-                m += bs
-        val_loss /= max(1, m)
-        print(f"[Local val] ep={ep} val_loss={val_loss:.4f}")
-        best_val = min(best_val, val_loss)
-
-    print(f"Best local val_loss={best_val:.4f}")
+    _train_embedder(backbone, clf, train_loader, val_loader, cross_entropy, cross_entropy,
+                    epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback)
 
 
 def train_embedder_vpnca(
     backbone, vpnca, train_loader, val_loader, present_classes, num_client_samples,
-    epochs=EPOCHS_EMB, lr=LR_EMB, device=DEVICE, use_amp=False,
+    epochs=EPOCHS_EMB, lr=LR_EMB, device=DEVICE, use_amp=False, *, fast_gpu=False,
+    val_every=None, quiet=False, epoch_callback=None,
 ):
-    backbone.to(device)
-    vpnca.to(device)
     present_classes = torch.as_tensor(present_classes, dtype=torch.long, device=device)
-    amp_enabled = bool(use_amp and torch.device(device).type == "cuda")
-    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
-    params = list(backbone.parameters()) + list(vpnca.parameters())
-    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
 
+    def proxy_loss(z, y):
+        return vpnca(z, y, present_classes, num_client_samples)
+
+    _train_embedder(backbone, vpnca, train_loader, val_loader, proxy_loss, vpnca.eval_loss,
+                    epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback,
+                    clip=True)
+
+
+def _train_embedder(backbone, classifier, train_loader, val_loader, train_loss, val_loss,
+                    epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback,
+                    *, clip=False):
+    backbone.to(device)
+    classifier.to(device)
+    interval = VCLConfig(fast_gpu=fast_gpu, val_every=val_every).resolved_val_every
+    dtype = _amp_dtype(device, use_amp, fast_gpu)
+    scaler = _grad_scaler(dtype)
+    params = list(backbone.parameters()) + list(classifier.parameters())
+    opt = _adamw(params, device=device, fast_gpu=fast_gpu, lr=lr, weight_decay=1e-4)
+    mode = "VPNCA" if clip else "CE"
+    label = "VPNCA " if clip else ""
+    best_val = math.inf
     for epoch in range(1, epochs + 1):
-        # MobileNetAttentionEmbedder.train() keeps BatchNorm2d in eval with fix_bn.
         backbone.train()
-        vpnca.train()
-        total_loss, count = 0.0, 0
-        for x, y in tqdm(train_loader, desc=f"Train VPNCA ep={epoch}", ncols=0, leave=False):
+        classifier.train()
+        total = torch.zeros((), device=device) if fast_gpu else 0.0
+        count = 0
+        bar = _tqdm(train_loader, f"Train {mode} ep={epoch}", quiet)
+        for x, y in bar:
             x = x.to(device, non_blocking=True)
-            y = y.to(device, non_blocking=True).view(-1).long()
-            optimizer.zero_grad(set_to_none=True)
-            with torch.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-                z = backbone(x)
-            loss = vpnca(z, y, present_classes, num_client_samples)
-            if not torch.isfinite(loss):
+            y = y.to(device, non_blocking=True).reshape(-1).long()
+            opt.zero_grad(set_to_none=True)
+            with _autocast(dtype):
+                loss = train_loss(backbone(x), y)
+            if clip and not fast_gpu and not torch.isfinite(loss):
                 raise FloatingPointError(f"Nonfinite VPNCA loss in epoch {epoch}")
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            # GradScaler tracks AMP overflow during unscale_. Skip a nonfinite norm.
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                params, max_norm=5.0, error_if_nonfinite=not amp_enabled,
-            )
-            if not amp_enabled or torch.isfinite(grad_norm):
-                scaler.step(optimizer)
-            scaler.update()
-            total_loss += loss.item() * y.numel()
+            if scaler is None:
+                loss.backward()
+            else:
+                scaler.scale(loss).backward()
+            grad_norm = None
+            if clip:
+                if scaler is not None:
+                    scaler.unscale_(opt)
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    params, max_norm=5.0, error_if_nonfinite=dtype is None and not fast_gpu,
+                )
+            if scaler is None:
+                opt.step()
+            else:
+                if fast_gpu or grad_norm is None or torch.isfinite(grad_norm):
+                    scaler.step(opt)
+                scaler.update()
             count += y.numel()
-        print(f"[Local VPNCA train] ep={epoch} loss={total_loss / max(1, count):.4f}")
+            total += (loss.detach() if fast_gpu else loss.item()) * y.numel()
+            if not fast_gpu:
+                bar.set_postfix(loss=f"{total / count:.4f}")
+        average = _epoch_loss(total, count, f"{mode} train epoch {epoch}")
+        if not quiet:
+            print(f"[Local {label}train] ep={epoch} loss={average:.4f}")
+        if epoch_callback:
+            epoch_callback(epoch, average)
 
+        if epoch != epochs and (interval == 0 or epoch % interval):
+            continue
         backbone.eval()
-        vpnca.eval()
-        total_loss, count = 0.0, 0
-        with torch.no_grad():
+        classifier.eval()
+        total = torch.zeros((), device=device) if fast_gpu else 0.0
+        count = 0
+        # DataLoader consumes a base seed even when it is sequential and single-process.
+        preserve_rng = fast_gpu or val_every is not None
+        with (torch.random.fork_rng(devices=[]) if preserve_rng else nullcontext()), torch.no_grad():
             for x, y in val_loader:
                 x = x.to(device, non_blocking=True)
-                y = y.to(device, non_blocking=True).view(-1).long()
-                with torch.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-                    z = backbone(x)
-                loss = vpnca.eval_loss(z, y)
-                if not torch.isfinite(loss):
-                    raise FloatingPointError(f"Nonfinite VPNCA validation loss in epoch {epoch}")
-                total_loss += loss.item() * y.numel()
+                y = y.to(device, non_blocking=True).reshape(-1).long()
+                with _autocast(dtype):
+                    loss = val_loss(backbone(x), y)
+                total += (loss if fast_gpu else loss.item()) * y.numel()
                 count += y.numel()
-        print(f"[Local VPNCA val] ep={epoch} val_loss={total_loss / max(1, count):.4f}")
+        average = _epoch_loss(total, count, f"{mode} validation epoch {epoch}")
+        if not quiet:
+            print(f"[Local {label}val] ep={epoch} val_loss={average:.4f}")
+        best_val = min(best_val, average)
+    if not quiet and not clip:
+        print(f"Best local val_loss={best_val:.4f}")
 
 
 # =========================================================
@@ -903,32 +1012,34 @@ def collect_embeddings(
     backbone,
     loader,
     normalize: bool = True,
-    device: Optional[str] = None,
+    device: str | None = None,
     use_amp: bool = False,
+    *, fast_gpu=False, resident=False,
 ):
     if device is None:
         device = str(next(backbone.parameters()).device)
-    amp_enabled = bool(use_amp and str(device).startswith("cuda"))
+    dtype = _amp_dtype(device, use_amp, fast_gpu)
     backbone.eval()
     Z, Y = [], []
     with torch.no_grad():
         for x, y in loader:
             x = x.to(device, non_blocking=True)
             y = y.view(-1).long()
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+            with _autocast(dtype):
                 z = backbone(x)
             z = z.float()
             if normalize:
                 z = F.normalize(z, p=2, dim=1)
-            Z.append(z.cpu())
-            Y.append(y.cpu())
+            Z.append(z if resident else z.cpu())
+            Y.append(y.to(device) if resident else y.cpu())
     return torch.cat(Z, 0), torch.cat(Y, 0)
 
 
 def fit_feature_gaussians_vpnca_full(
     Z, Y, num_classes, *, mc_samples=5, prior_std=None, init_sigma=0.05,
     kl_weight=1.0, scale=1.0, steps=200, lr=0.01, batch_size=None, device=None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    fast_gpu=False,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Fit full Gaussian proxies to normalized features in the FedAvg space."""
     if steps < 1 or (batch_size is not None and batch_size < 1):
         raise ValueError("VPNCA post-fit steps and batch size must be positive")
@@ -943,8 +1054,10 @@ def fit_feature_gaussians_vpnca_full(
     ).to(Z.device)
     with torch.no_grad():
         for cls in present_classes.tolist():
-            vpnca.mu[cls] = Z[Y == cls].mean(dim=0)
-    optimizer = torch.optim.AdamW(vpnca.parameters(), lr=lr, weight_decay=1e-4)
+            vpnca.mu[cls] = Z[cls == Y].mean(dim=0)
+    optimizer = _adamw(vpnca.parameters(), device=Z.device, fast_gpu=fast_gpu,
+                       lr=lr, weight_decay=1e-4)
+    total = torch.zeros((), device=Z.device) if fast_gpu else None
     for _ in range(steps):
         z, y = Z, Y
         if batch_size is not None and batch_size < n_samples:
@@ -952,11 +1065,15 @@ def fit_feature_gaussians_vpnca_full(
             z, y = Z[indices], Y[indices]
         optimizer.zero_grad(set_to_none=True)
         loss = vpnca(z, y, present_classes, n_samples)
-        if not torch.isfinite(loss):
+        if total is not None:
+            total += loss.detach() * y.numel()
+        elif not torch.isfinite(loss):
             raise FloatingPointError("Nonfinite VPNCA post-fit loss")
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(vpnca.parameters(), max_norm=5.0, error_if_nonfinite=True)
+        torch.nn.utils.clip_grad_norm_(vpnca.parameters(), max_norm=5.0, error_if_nonfinite=not fast_gpu)
         optimizer.step()
+    if total is not None:
+        _epoch_loss(total, steps * y.numel(), "VPNCA post-fit")
     return vpnca.export_gaussians(present_classes)
 
 
@@ -969,7 +1086,8 @@ def fit_feature_gaussians_vi_diag(
     num_classes: int,
     steps: int = NUM_SVI_STEPS,
     lr: float = SVI_LR,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    *, quiet=False,
+) -> tuple[torch.Tensor, torch.Tensor]:
     import pyro
     import pyro.distributions as dist
     from pyro.infer import SVI, Trace_ELBO
@@ -1003,9 +1121,9 @@ def fit_feature_gaussians_vi_diag(
             pyro.sample("log_sigma", dist.Normal(log_sigma_loc, log_sigma_scale).to_event(1))
 
     svi = SVI(model, guide, pyro.optim.Adam({"lr": lr}), loss=Trace_ELBO())
-    for step in tqdm(range(steps), desc="SVI fit diag Gaussians", ncols=0, leave=False):
+    for step in _tqdm(range(steps), "SVI fit diag Gaussians", quiet):
         loss = svi.step()
-        if (step + 1) % 200 == 0 or step == 0:
+        if (not quiet and (step + 1) % 200 == 0) or step == 0:
             print(f"[SVI] step={step+1}/{steps}, loss={loss:.4f}")
 
     mu_loc = pyro.param("mu_loc").detach().cpu()
@@ -1026,7 +1144,7 @@ def fit_feature_gaussians_fullrank(
     ridge: float = RIDGE,
     shrink: float = SHRINK,
     tied_cov: bool = USE_TIED_COV,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     assert Z.ndim == 2 and Y.ndim == 1
     D = Z.size(1)
     Zc = Z.cpu()
@@ -1076,118 +1194,69 @@ def fit_feature_gaussians_fullrank(
 # =========================================================
 # Synthetic feature generation (server-side)
 # =========================================================
-def make_synth_loader_weighted(
-    agg: Dict[int, List[Tuple[torch.Tensor, torch.Tensor, int]]],
-    class_prior: torch.Tensor,
-    total_synth: int,
-    batch_size: int = BATCH_SIZE,
-):
-    Xs, Ys = [], []
-    C = class_prior.numel()
-    pr = class_prior.cpu().numpy()
-
-    for c in range(C):
-        items = agg.get(c, [])
-        if len(items) == 0:
-            continue
-        n_c = max(1, int(round(total_synth * pr[c])))
-        cnts = np.array([w for (_, _, w) in items], dtype=np.float64)
-        cnts = cnts / (cnts.sum() + 1e-12)
-        alloc = np.random.multinomial(n_c, cnts)
-
-        for (mu_c, L_c, _), k in zip(items, alloc):
-            if k <= 0:
-                continue
-            eps = torch.randn(k, mu_c.numel())
-            x = eps @ L_c.T + mu_c
-            x = F.normalize(x, p=2, dim=1)
-            y = torch.full((k,), c, dtype=torch.long)
-            Xs.append(x)
-            Ys.append(y)
-
-    if not Xs:
-        raise RuntimeError("No synthetic samples generated.")
-    X = torch.cat(Xs, 0)
-    Y = torch.cat(Ys, 0)
-
-    ds = TensorDataset(X, Y)
-    return DataLoader(ds, batch_size=batch_size, shuffle=True,
-                      num_workers=N_WORKERS, pin_memory=False, drop_last=False)
+def make_synth_loader_weighted(agg, class_prior, total_synth, batch_size=BATCH_SIZE, *, device=None):
+    return _make_synthetic_batches(
+        agg, range(class_prior.numel()), class_prior, total_synth, batch_size, device,
+    )
 
 
 def make_synth_loader_weighted_subset(
-    agg: Dict[int, List[Tuple[torch.Tensor, torch.Tensor, int]]],
-    class_ids: List[int],
-    class_prior: torch.Tensor,
-    total_synth: int,
-    batch_size: int = BATCH_SIZE,
+    agg, class_ids, class_prior, total_synth, batch_size=BATCH_SIZE, *, device=None,
 ):
-    Xs, Ys = [], []
-    pr = class_prior.detach().cpu().numpy()
-    pr = pr / (pr.sum() + 1e-12)
+    return _make_synthetic_batches(
+        agg, class_ids, class_prior / (class_prior.sum() + 1e-12), total_synth, batch_size, device,
+    )
 
-    for j, c_global in enumerate(class_ids):
-        items = agg.get(int(c_global), [])
-        if len(items) == 0:
+
+def _make_synthetic_batches(agg, class_ids, class_prior, total_synth, batch_size, device):
+    features, labels = [], []
+    for c, prior in zip(class_ids, class_prior.detach().cpu().numpy(), strict=True):
+        items = agg.get(int(c), [])
+        if not items:
             continue
-
-        n_c = max(1, int(round(total_synth * pr[j])))
-
-        cnts = np.array([w for (_, _, w) in items], dtype=np.float64)
-        cnts = cnts / (cnts.sum() + 1e-12)
-        alloc = np.random.multinomial(n_c, cnts)
-
-        for (mu_c, L_c, _), k in zip(items, alloc):
-            if k <= 0:
+        count = max(1, round(total_synth * prior))
+        weights = np.array([weight for _, _, weight in items], dtype=np.float64)
+        allocation = np.random.multinomial(count, weights / (weights.sum() + 1e-12))
+        for (mu, chol, _), size in zip(items, allocation, strict=True):
+            if size == 0:
                 continue
-            eps = torch.randn(k, mu_c.numel())
-            x = eps @ L_c.T + mu_c
-            x = F.normalize(x, p=2, dim=1)
-            y = torch.full((k,), int(c_global), dtype=torch.long)
-            Xs.append(x)
-            Ys.append(y)
-
-    if not Xs:
-        raise RuntimeError("No synthetic samples generated for subset (agg missing those classes).")
-
-    X = torch.cat(Xs, 0)
-    Y = torch.cat(Ys, 0)
-    ds = TensorDataset(X, Y)
-    return DataLoader(ds, batch_size=batch_size, shuffle=True,
+            eps = torch.randn(size, mu.numel(), device=device)
+            x = eps @ chol.to(device).T + mu.to(device)
+            features.append(F.normalize(x, p=2, dim=1))
+            labels.append(torch.full((size,), int(c), dtype=torch.long, device=device))
+    if not features:
+        raise RuntimeError("No synthetic samples generated.")
+    x, y = torch.cat(features), torch.cat(labels)
+    if device is not None:
+        return ResidentBatches(x, y, batch_size, shuffle=True)
+    return DataLoader(TensorDataset(x, y), batch_size=batch_size, shuffle=True,
                       num_workers=N_WORKERS, pin_memory=False, drop_last=False)
 
 
 # =========================================================
 # Continual helpers + evaluation
 # =========================================================
-def build_class_incremental_tasks(num_classes: int, num_tasks: int) -> List[List[int]]:
+def build_class_incremental_tasks(num_classes: int, num_tasks: int) -> list[list[int]]:
     num_tasks = max(1, min(num_tasks, num_classes))
     classes = np.arange(num_classes)
     splits = np.array_split(classes, num_tasks)
     return [split.astype(int).tolist() for split in splits]
 
 
-def make_task_subset_indices(ds, cls_ids: List[int]) -> List[int]:
-    cls_set = set(int(c) for c in cls_ids)
-    indices = []
-    for i in range(len(ds)):
-        _, y = ds[i]
-        y_int = int(y if np.ndim(y) == 0 else y[0])
-        if y_int in cls_set:
-            indices.append(i)
-    return indices
+def make_task_subset_indices(ds, cls_ids: list[int]) -> list[int]:
+    return np.flatnonzero(np.isin(_extract_ds_labels(ds), cls_ids)).tolist()
 
 
 def eval_class_il_on_subset(
     backbone,
     head,
     ds,
-    eval_class_ids: List[int],
-    logit_class_ids: Optional[List[int]] = None,
+    eval_class_ids: list[int],
+    logit_class_ids: list[int] | None = None,
     batch_size: int = BATCH_SIZE,
     num_workers: int = N_WORKERS,
     pin_memory: bool = PIN,
-    device: Optional[str] = None,
+    device: str | None = None,
     use_amp: bool = False,
 ) -> float:
     """Evaluate accuracy on ds restricted to eval_class_ids, predicting among logit_class_ids."""
@@ -1219,11 +1288,26 @@ def eval_class_il_on_subset(
     return 100.0 * cor / max(1, tot)
 
 
-def compute_cl_metrics(acc_matrix: np.ndarray) -> Dict[str, Any]:
+@torch.no_grad()
+def _cached_eval_predictions(head, cache, eval_class_ids, logit_class_ids, batch_size, dtype):
+    z, y = cache
+    indices = torch.where(torch.isin(y, y.new_tensor(eval_class_ids)))[0]
+    head.eval()
+    if indices.numel() == 0:
+        return y[:0], y[:0]
+    predictions = []
+    for batch in indices.split(batch_size):
+        with _autocast(dtype):
+            logits = head(z[batch])
+        predictions.append(mask_logits_to_classes(logits, logit_class_ids).argmax(1))
+    return torch.cat(predictions), y[indices]
+
+
+def compute_cl_metrics(acc_matrix: np.ndarray) -> dict[str, Any]:
     """Compute AvgAcc (mean final accuracy across tasks) and Forgetting per paper Section 4."""
     T_tasks = acc_matrix.shape[0]
     avg_acc = float(np.mean(acc_matrix[T_tasks - 1, :]))
-    per_task_forgetting: List[float] = []
+    per_task_forgetting: list[float] = []
     for i in range(T_tasks - 1):
         best_pre_final = float(acc_matrix[:T_tasks - 1, i].max())
         final = float(acc_matrix[T_tasks - 1, i])
@@ -1241,19 +1325,20 @@ def compute_cl_metrics(acc_matrix: np.ndarray) -> Dict[str, Any]:
 # =========================================================
 def run_continual_shared_head(
     global_backbone: nn.Module,
-    agg: Dict[int, List[Tuple[torch.Tensor, torch.Tensor, int]]],
+    agg: dict[int, list[tuple[torch.Tensor, torch.Tensor, int]]],
     prior: torch.Tensor,
     val_ds,
     test_ds,
     num_classes: int,
-    client_gauss: List[Tuple[torch.Tensor, torch.Tensor]],
-    cfg: Optional[VCLConfig] = None,
-) -> Optional[Dict[str, Any]]:
+    client_gauss: list[tuple[torch.Tensor, torch.Tensor]],
+    cfg: VCLConfig | None = None,
+    *, test_loader=None,
+) -> dict[str, Any] | None:
     if cfg is None:
         cfg = VCLConfig.from_preset("original")
 
     if not cfg.use_continual_fed:
-        print("[Continual] disabled.")
+        cfg.info("[Continual] disabled.")
         return None
 
     device = next(global_backbone.parameters()).device
@@ -1262,12 +1347,30 @@ def run_continual_shared_head(
     for p in global_backbone.parameters():
         p.requires_grad = False
 
+    cache = None
+    dtype = _amp_dtype(device, cfg.use_amp, cfg.fast_gpu)
+    if cfg.fast_gpu:
+        loader = test_loader if test_loader is not None else _image_loader(test_ds, cfg, device)
+        cache = collect_embeddings(global_backbone, loader, device=device,
+                                   use_amp=cfg.use_amp, fast_gpu=True, resident=True)
+
+    def evaluate(eval_classes, logit_classes):
+        if cache is not None:
+            pred, y = _cached_eval_predictions(
+                head, cache, eval_classes, logit_classes, cfg.batch_size, dtype,
+            )
+            return 100.0 * (pred == y).sum().item() / max(1, y.numel())
+        return eval_class_il_on_subset(
+            global_backbone, head, test_ds, eval_classes, logit_classes,
+            cfg.batch_size, cfg.num_workers, pin_memory, str(device), cfg.use_amp,
+        )
+
     task_splits = build_class_incremental_tasks(num_classes, cfg.num_tasks)
     num_tasks = len(task_splits)
 
-    print("\n=== Continual federated evaluation (single-head class-incremental) ===")
+    cfg.info("\n=== Continual federated evaluation (single-head class-incremental) ===")
     for t, cls_ids in enumerate(task_splits):
-        print(f"[Task {t}] classes: {cls_ids}")
+        cfg.info(f"[Task {t}] classes: {cls_ids}")
 
     # -------------------------------------------------
     # Accuracy matrices A_{t,k} for Class-IL and Task-IL
@@ -1276,7 +1379,8 @@ def run_continual_shared_head(
     task_il_acc_matrix = np.zeros((num_tasks, num_tasks), dtype=np.float32)
 
     head = make_head(num_classes, cfg=cfg).to(device)
-    opt = torch.optim.AdamW(head.parameters(), lr=cfg.head_lr, weight_decay=cfg.head_wd)
+    opt = _adamw(head.parameters(), device=device, fast_gpu=cfg.fast_gpu,
+                 lr=cfg.head_lr, weight_decay=cfg.head_wd)
 
     # init head from average mu
     with torch.no_grad():
@@ -1291,14 +1395,15 @@ def run_continual_shared_head(
             if head.fc.bias is not None:
                 head.fc.bias.zero_()
 
-    seen_classes: List[int] = []
+    seen_classes: list[int] = []
 
     # =========================================================
     # Continual training loop
     # =========================================================
     for task_id, cls_ids in enumerate(task_splits):
+        emit_progress(cfg.progress_events, "cl_task", task=task_id + 1, num_tasks=num_tasks)
         cls_ids = list(map(int, cls_ids))
-        print(f"\n--- Task {task_id} --- classes={cls_ids}")
+        cfg.info(f"\n--- Task {task_id} --- classes={cls_ids}")
 
         teacher = make_head(num_classes, cfg=cfg).to(device)
         teacher.load_state_dict(head.state_dict())
@@ -1312,7 +1417,7 @@ def run_continual_shared_head(
         synth_loader = make_synth_loader_weighted_subset(
             agg, cls_ids, prior_task,
             cfg.per_class_synth * len(cls_ids),
-            cfg.batch_size
+            cfg.batch_size, device=device if cfg.fast_gpu else None,
         )
 
         # Replay loader
@@ -1323,13 +1428,15 @@ def run_continual_shared_head(
             replay_loader = make_synth_loader_weighted_subset(
                 agg, seen_classes, prior_old,
                 cfg.replay_per_old_class * len(seen_classes),
-                cfg.batch_size
+                cfg.batch_size, device=device if cfg.fast_gpu else None,
             )
             replay_iter = cycle_loader(replay_loader)
 
         # ---- Train head ----
         for ep in range(cfg.head_epochs):
             head.train()
+            epoch_loss = torch.zeros((), device=device) if cfg.fast_gpu else None
+            count = 0
             for z_cur, y_cur in synth_loader:
                 z_cur = z_cur.to(device)
                 y_cur = y_cur.to(device)
@@ -1356,6 +1463,11 @@ def run_continual_shared_head(
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
+                if epoch_loss is not None:
+                    epoch_loss += loss.detach() * y_cur.numel()
+                    count += y_cur.numel()
+            if epoch_loss is not None:
+                _epoch_loss(epoch_loss, count, f"continual task {task_id + 1} epoch {ep + 1}")
 
         # Update seen classes
         for c in cls_ids:
@@ -1366,64 +1478,32 @@ def run_continual_shared_head(
         # Evaluate on all learned tasks (Class-IL and Task-IL)
         # =====================================================
         for k in range(task_id + 1):
-            acc_cil = eval_class_il_on_subset(
-                global_backbone,
-                head,
-                test_ds,
-                eval_class_ids=task_splits[k],
-                logit_class_ids=seen_classes,
-                batch_size=cfg.batch_size,
-                num_workers=cfg.num_workers,
-                pin_memory=pin_memory,
-                device=str(device),
-                use_amp=cfg.use_amp,
-            )
-            acc_til = eval_class_il_on_subset(
-                global_backbone,
-                head,
-                test_ds,
-                eval_class_ids=task_splits[k],
-                logit_class_ids=task_splits[k],
-                batch_size=cfg.batch_size,
-                num_workers=cfg.num_workers,
-                pin_memory=pin_memory,
-                device=str(device),
-                use_amp=cfg.use_amp,
-            )
+            acc_cil = evaluate(task_splits[k], seen_classes)
+            acc_til = evaluate(task_splits[k], task_splits[k])
             class_il_acc_matrix[task_id, k] = acc_cil
             task_il_acc_matrix[task_id, k] = acc_til
-            print(f"[Task {task_id}] TEST acc on Task {k}: Class-IL={acc_cil:.2f}% | Task-IL={acc_til:.2f}%")
+            cfg.info(f"[Task {task_id}] TEST acc on Task {k}: Class-IL={acc_cil:.2f}% | Task-IL={acc_til:.2f}%")
 
     # =========================================================
     # FINAL TEST (overall accuracy)
     # =========================================================
-    print("\n=== FINAL TEST ===")
-    overall = eval_class_il_on_subset(
-        global_backbone,
-        head,
-        test_ds,
-        eval_class_ids=list(range(num_classes)),
-        logit_class_ids=list(range(num_classes)),
-        batch_size=cfg.batch_size,
-        num_workers=cfg.num_workers,
-        pin_memory=pin_memory,
-        device=str(device),
-        use_amp=cfg.use_amp,
-    )
-    print(f"[FINAL TEST] overall acc={overall:.2f}% (class-IL, all classes)")
+    cfg.info("\n=== FINAL TEST ===")
+    all_classes = list(range(num_classes))
+    overall = evaluate(all_classes, all_classes)
+    cfg.info(f"[FINAL TEST] overall acc={overall:.2f}% (class-IL, all classes)")
 
     class_il_metrics = compute_cl_metrics(class_il_acc_matrix)
     task_il_metrics = compute_cl_metrics(task_il_acc_matrix)
 
-    print("\n=== Class-IL Summary (Section 4) ===")
-    print(f"Class-IL AvgAcc: {class_il_metrics['avg_acc']:.2f}% | AvgForgetting: {class_il_metrics['avg_forgetting']:.2f}%")
+    cfg.info("\n=== Class-IL Summary (Section 4) ===")
+    cfg.info(f"Class-IL AvgAcc: {class_il_metrics['avg_acc']:.2f}% | AvgForgetting: {class_il_metrics['avg_forgetting']:.2f}%")
     for i, f in enumerate(class_il_metrics["per_task_forgetting"]):
-        print(f"  Task {i} Class-IL forgetting: {f:.2f}%")
+        cfg.info(f"  Task {i} Class-IL forgetting: {f:.2f}%")
 
-    print("\n=== Task-IL Summary (side-by-side) ===")
-    print(f"Task-IL  AvgAcc: {task_il_metrics['avg_acc']:.2f}% | AvgForgetting: {task_il_metrics['avg_forgetting']:.2f}%")
+    cfg.info("\n=== Task-IL Summary (side-by-side) ===")
+    cfg.info(f"Task-IL  AvgAcc: {task_il_metrics['avg_acc']:.2f}% | AvgForgetting: {task_il_metrics['avg_forgetting']:.2f}%")
     for i, f in enumerate(task_il_metrics["per_task_forgetting"]):
-        print(f"  Task {i} Task-IL  forgetting: {f:.2f}%")
+        cfg.info(f"  Task {i} Task-IL  forgetting: {f:.2f}%")
 
     return {
         "head": head,
@@ -1436,8 +1516,14 @@ def run_continual_shared_head(
     }
 
 
+def _extract_labels(ds):
+    return _extract_ds_labels(ds)
+
+
 def _extract_ds_labels(ds) -> np.ndarray:
     """Extract integer labels from a dataset without triggering transforms if .labels exists."""
+    if isinstance(ds, Subset):
+        return _extract_ds_labels(ds.dataset)[np.asarray(ds.indices, dtype=int)]
     raw = getattr(ds, "labels", None)
     if raw is not None:
         arr = np.asarray(raw)
@@ -1451,7 +1537,7 @@ def _extract_ds_labels(ds) -> np.ndarray:
     return np.array(ys, dtype=int)
 
 
-def _make_debug_subset(ds, max_samples: int = 400, seed: int = 42, labels: Optional[np.ndarray] = None):
+def _make_debug_subset(ds, max_samples: int = 400, seed: int = 42, labels: np.ndarray | None = None):
     """Stratified deterministic subsampling for --debug smoke checks so every class is covered."""
     if len(ds) <= max_samples:
         return ds
@@ -1479,19 +1565,70 @@ def _make_debug_subset(ds, max_samples: int = 400, seed: int = 42, labels: Optio
 # =========================================================
 # Main
 # =========================================================
-def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
+def _has_raw_images(ds):
+    while isinstance(ds, Subset):
+        ds = ds.dataset
+    return hasattr(ds, "imgs")
+
+
+def _image_loader(ds, cfg, device):
+    if cfg.fast_gpu and _has_raw_images(ds):
+        return ResidentBatches(*_resident_images(ds, device), cfg.batch_size, image_batches=True)
+    return DataLoader(ds, batch_size=cfg.batch_size, shuffle=False,
+                      num_workers=cfg.num_workers, pin_memory=torch.device(device).type == "cuda",
+                      persistent_workers=cfg.num_workers > 0)
+
+
+def _configure_fast_cuda():
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cuda.matmul.allow_tf32 = True
+
+
+def main(cfg: VCLConfig | None = None) -> dict[str, Any]:
     if cfg is None:
         cfg = VCLConfig.from_preset("original")
 
+    if not cfg.fast_gpu or torch.device(cfg.device).type != "cuda":
+        return _run(cfg)
+    benchmark = torch.backends.cudnn.benchmark
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    precision = torch.get_float32_matmul_precision()
+    try:
+        _configure_fast_cuda()
+        return _run(cfg)
+    finally:
+        torch.backends.cudnn.benchmark = benchmark
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
+        torch.set_float32_matmul_precision(precision)
+
+
+def _run(cfg: VCLConfig) -> dict[str, Any]:
     set_seed(cfg.seed)
     device = cfg.device
-    pin_memory = (device == "cuda")
-    print(f"Using device: {device} | preset={cfg.preset} | fix_bn={cfg.fix_bn} | "
+    pin_memory = torch.device(device).type == "cuda"
+    fast_cuda = cfg.fast_gpu and pin_memory
+
+    def new_backbone():
+        model = MobileNetAttentionEmbedder(
+            cfg.embed_dim, cfg.backbone_trainable, in_channels=3, fix_bn=cfg.fix_bn,
+        ).to(device)
+        return model.to(memory_format=torch.channels_last) if fast_cuda else model
+
+    def report_epoch(client, epoch, loss):
+        emit_progress(cfg.progress_events, "client_epoch", client=client + 1,
+                      num_clients=cfg.num_clients, epoch=epoch, epochs=cfg.epochs_emb, loss=loss)
+
+    training_options = {"epochs": cfg.epochs_emb, "lr": cfg.lr_emb, "device": device,
+                            "use_amp": cfg.use_amp, "fast_gpu": cfg.fast_gpu,
+                            "val_every": cfg.val_every, "quiet": cfg.quiet}
+    cfg.info(f"Using device: {device} | preset={cfg.preset} | fix_bn={cfg.fix_bn} | "
           f"fix_dirichlet={cfg.fix_dirichlet} | kd_seen_only={cfg.kd_seen_only} | "
           f"per_class_synth={cfg.per_class_synth} | debug={cfg.debug}")
 
-    train_ds, val_ds, test_ds, y_train_all, in_ch, num_classes = build_medmnist(
-        cfg.dataset, data_root=cfg.data_root
+    train_ds, val_ds, test_ds, y_train_all, _in_ch, num_classes = build_medmnist(
+        cfg.dataset, data_root=cfg.data_root, **({"quiet": True} if cfg.quiet else {})
     )
     if cfg.debug:
         train_ds = _make_debug_subset(
@@ -1499,10 +1636,9 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
         )
         val_ds = _make_debug_subset(val_ds, max_samples=160, seed=cfg.seed)
         test_ds = _make_debug_subset(test_ds, max_samples=240, seed=cfg.seed)
-        y_train_all = np.array([
-            int(train_ds[i][1] if np.ndim(train_ds[i][1]) == 0 else train_ds[i][1][0])
-            for i in range(len(train_ds))
-        ], dtype=int)
+    y_train_all = _extract_ds_labels(train_ds)
+    resident_train = _resident_images(train_ds, device) if cfg.fast_gpu and _has_raw_images(train_ds) else None
+    resident_val = _resident_images(val_ds, device) if resident_train is not None else None
 
     total_synth = int(cfg.per_class_synth * num_classes)
     min_size = min(cfg.min_size, max(5, len(y_train_all) // (cfg.num_clients * 4))) if cfg.debug else cfg.min_size
@@ -1525,24 +1661,33 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
     val_splits = np.array_split(val_idx_all, cfg.num_clients)
 
     client_tr_loaders, client_va_loaders = [], []
-    client_label_counts: List[np.ndarray] = []
+    client_label_counts: list[np.ndarray] = []
 
     for cid in range(cfg.num_clients):
         tr_idx = tr_part.load_partition(cid)
         va_idx = val_splits[cid].tolist()
-        loader_tr, loader_va = make_client_loaders(
-            train_ds, val_ds, tr_idx, va_idx,
-            batch_size=cfg.batch_size, num_workers=cfg.num_workers, pin_memory=pin_memory
-        )
+        if resident_train is not None:
+            loader_tr = ResidentBatches(
+                *resident_train, cfg.batch_size, indices=torch.as_tensor(tr_idx, dtype=torch.long, device=device),
+                balanced=True, image_batches=True,
+            )
+            loader_va = ResidentBatches(
+                *resident_val, cfg.batch_size, indices=torch.as_tensor(va_idx, dtype=torch.long, device=device),
+                image_batches=True,
+            )
+        else:
+            loader_tr, loader_va = make_client_loaders(
+                train_ds, val_ds, tr_idx, va_idx,
+                batch_size=cfg.batch_size, num_workers=cfg.num_workers, pin_memory=pin_memory,
+            )
         client_tr_loaders.append(loader_tr)
         client_va_loaders.append(loader_va)
 
-        ys = [int(train_ds[i][1] if np.ndim(train_ds[i][1]) == 0 else train_ds[i][1][0]) for i in tr_idx]
-        counts = np.bincount(np.array(ys), minlength=num_classes)
-        print(f"[Client {cid}] Train class distribution:", {i: int(c) for i, c in enumerate(counts) if c > 0})
+        counts = np.bincount(y_train_all[tr_idx], minlength=num_classes)
+        cfg.info(f"[Client {cid}] Train class distribution:", {i: int(c) for i, c in enumerate(counts) if c > 0})
         client_label_counts.append(counts)
 
-    client_kl: Dict[str, float] = {}
+    client_kl: dict[str, float] = {}
     if cfg.print_kl:
         global_counts = sum(client_label_counts)
         global_freq = global_counts / max(1, global_counts.sum())
@@ -1550,11 +1695,11 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
             freq = cnt / max(1, cnt.sum())
             dkl = kl_div(freq, global_freq)
             client_kl[str(cid)] = dkl
-            print(f"[Client {cid}] KL(freq || global) = {dkl:.6f}")
+            cfg.info(f"[Client {cid}] KL(freq || global) = {dkl:.6f}")
 
-    print(f"\nDataset: {cfg.dataset} | embed_dim={cfg.embed_dim} | num_classes={num_classes} | num_clients={cfg.num_clients} | "
+    cfg.info(f"\nDataset: {cfg.dataset} | embed_dim={cfg.embed_dim} | num_classes={num_classes} | num_clients={cfg.num_clients} | "
           f"alpha={cfg.alpha} | rounds={cfg.num_rounds} | partition={cfg.partition_mode}")
-    print(f"Local LR={cfg.lr_emb:g} | FIT_MODE={cfg.fit_mode} | head={'cosine' if cfg.use_cosine_head else 'linear'}")
+    cfg.info(f"Local LR={cfg.lr_emb:g} | FIT_MODE={cfg.fit_mode} | head={'cosine' if cfg.use_cosine_head else 'linear'}")
 
     if cfg.local_loss not in ("ce", "vpnca"):
         raise ValueError("local_loss must be 'ce' or 'vpnca'")
@@ -1567,32 +1712,30 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
     }
 
     # ---- Local training ----
-    client_backbones = [
-        MobileNetAttentionEmbedder(cfg.embed_dim, cfg.backbone_trainable, in_channels=3, fix_bn=cfg.fix_bn).to(device)
-        for _ in range(cfg.num_clients)
-    ]
+    client_backbones = [new_backbone() for _ in range(cfg.num_clients)]
     if cfg.local_loss == "ce":
         client_clfs = [CEClassifier(cfg.embed_dim, num_classes).to(device) for _ in range(cfg.num_clients)]
         for cid in range(cfg.num_clients):
-            print(f"\n--- Client {cid} (CE) ---")
+            cfg.info(f"\n--- Client {cid} (CE) ---")
             train_embedder_ce(
                 client_backbones[cid], client_clfs[cid],
                 client_tr_loaders[cid], client_va_loaders[cid],
-                epochs=cfg.epochs_emb, lr=cfg.lr_emb, device=device, use_amp=cfg.use_amp
+                epoch_callback=lambda epoch, loss, client=cid: report_epoch(client, epoch, loss),
+                **training_options
             )
     else:
         for cid, counts in enumerate(client_label_counts):
-            print(f"\n--- Client {cid} (VPNCA) ---")
+            cfg.info(f"\n--- Client {cid} (VPNCA) ---")
             vpnca = VariationalProxyNCA(num_classes, cfg.embed_dim, **vpnca_options)
             train_embedder_vpnca(
                 client_backbones[cid], vpnca, client_tr_loaders[cid], client_va_loaders[cid],
                 np.flatnonzero(counts), int(counts.sum()),
-                epochs=cfg.epochs_emb, lr=cfg.lr_emb, device=device, use_amp=cfg.use_amp,
+                epoch_callback=lambda epoch, loss, client=cid: report_epoch(client, epoch, loss),
+                **training_options,
             )
 
-    global_backbone = MobileNetAttentionEmbedder(
-        cfg.embed_dim, cfg.backbone_trainable, in_channels=3, fix_bn=cfg.fix_bn
-    ).to(device)
+    emit_progress(cfg.progress_events, "fedavg")
+    global_backbone = new_backbone()
     with torch.no_grad():
         avg = {}
         keys = client_backbones[0].state_dict().keys()
@@ -1602,20 +1745,27 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
         global_backbone.load_state_dict(avg)
 
     # ---- Fit per-client class Gaussians on embeddings ----
-    client_gauss: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    emit_progress(cfg.progress_events, "gaussians")
+    client_gauss: list[tuple[torch.Tensor, torch.Tensor]] = []
     for cid in range(cfg.num_clients):
         feature_loader = client_tr_loaders[cid]
-        if cfg.fit_mode == "vpnca_full":
+        if cfg.fit_mode == "vpnca_full" and isinstance(feature_loader, ResidentBatches):
+            feature_loader = ResidentBatches(
+                feature_loader.x, feature_loader.y, cfg.batch_size,
+                indices=feature_loader.indices, image_batches=True,
+            )
+        elif cfg.fit_mode == "vpnca_full":
             # Traverse the underlying subset once so replacement sampling cannot omit rare classes.
             feature_loader = DataLoader(
                 feature_loader.dataset, batch_size=cfg.batch_size,
                 num_workers=cfg.num_workers, pin_memory=pin_memory,
             )
         Zc, Yc = collect_embeddings(
-            global_backbone, feature_loader, normalize=True, device=device, use_amp=cfg.use_amp
+            global_backbone, feature_loader, normalize=True, device=device, use_amp=cfg.use_amp,
+            fast_gpu=cfg.fast_gpu
         )
         if cfg.fit_mode == "vi_diag":
-            mu, L = fit_feature_gaussians_vi_diag(Zc, Yc, num_classes, steps=cfg.num_svi_steps, lr=cfg.svi_lr)
+            mu, L = fit_feature_gaussians_vi_diag(Zc, Yc, num_classes, steps=cfg.num_svi_steps, lr=cfg.svi_lr, quiet=cfg.quiet)
         elif cfg.fit_mode == "moments_full":
             mu, L = fit_feature_gaussians_fullrank(
                 Zc, Yc, num_classes, ridge=cfg.ridge, shrink=cfg.shrink, tied_cov=cfg.use_tied_cov
@@ -1624,14 +1774,14 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
             steps = min(cfg.vpnca_post_steps, 10) if cfg.debug else cfg.vpnca_post_steps
             mu, L = fit_feature_gaussians_vpnca_full(
                 Zc, Yc, num_classes, **vpnca_options, steps=steps, lr=cfg.vpnca_post_lr,
-                batch_size=cfg.batch_size, device=device,
+                batch_size=cfg.batch_size, device=device, fast_gpu=cfg.fast_gpu,
             )
         else:
             raise ValueError("FIT_MODE must be 'vi_diag', 'moments_full' or 'vpnca_full'")
         client_gauss.append((mu, L))
 
     # ---- Aggregate (server) ----
-    agg: Dict[int, List[Tuple[torch.Tensor, torch.Tensor, int]]] = {c: [] for c in range(num_classes)}
+    agg: dict[int, list[tuple[torch.Tensor, torch.Tensor, int]]] = {c: [] for c in range(num_classes)}
     for cid, (mu, L) in enumerate(client_gauss):
         cnts = client_label_counts[cid]
         for c in range(num_classes):
@@ -1648,14 +1798,17 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
     prior = cfg.prior_mix_beta * emp + (1 - cfg.prior_mix_beta) * uniform
     prior = torch.clamp(prior, cfg.prior_floor, cfg.prior_cap)
     prior = prior / prior.sum()
-    print("Mixed class prior:", {i: f"{prior[i].item():.4f}" for i in range(num_classes)})
+    cfg.info("Mixed class prior:", {i: f"{prior[i].item():.4f}" for i in range(num_classes)})
 
     # ---- One-shot synthetic loader ----
-    synth_loader = make_synth_loader_weighted(agg, prior, total_synth, cfg.batch_size)
+    synth_loader = make_synth_loader_weighted(
+        agg, prior, total_synth, cfg.batch_size, device=device if cfg.fast_gpu else None,
+    )
 
     # ---- Train one-shot head on synthetic features ----
     head = make_head(num_classes, cfg=cfg).to(device)
-    opt_head = torch.optim.AdamW(head.parameters(), lr=cfg.head_lr, weight_decay=cfg.head_wd)
+    opt_head = _adamw(head.parameters(), device=device, fast_gpu=cfg.fast_gpu,
+                     lr=cfg.head_lr, weight_decay=cfg.head_wd)
 
     with torch.no_grad():
         avg_mu = torch.stack([m for m, _ in client_gauss]).mean(0)
@@ -1672,9 +1825,9 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
     for ep in range(1, cfg.head_epochs + 1):
         head.train()
         total = 0
-        run_loss = 0.0
-        correct = 0
-        pbar = tqdm(synth_loader, desc=f"Head(SYN) ep={ep}/{cfg.head_epochs}", ncols=0, leave=False)
+        run_loss = torch.zeros((), device=device) if cfg.fast_gpu else 0.0
+        correct = torch.zeros((), device=device, dtype=torch.long) if cfg.fast_gpu else 0
+        pbar = _tqdm(synth_loader, f"Head(SYN) ep={ep}/{cfg.head_epochs}", cfg.quiet)
         for z_cpu, y_cpu in pbar:
             z = z_cpu.to(device, non_blocking=True)
             y = y_cpu.to(device, non_blocking=True).view(-1).long()
@@ -1687,32 +1840,33 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
 
             bs = z.size(0)
             total += bs
-            run_loss += loss.item() * bs
-            correct += (logits.argmax(1) == y).sum().item()
-            pbar.set_postfix(
-                avg_loss=f"{run_loss / max(1, total):.4f}",
-                acc=f"{100.0 * correct / max(1, total):.2f}%",
-            )
-        print(f"[Head(SYN) ep={ep:02d}] loss={run_loss / max(1, total):.4f} acc={100.0 * correct / max(1, total):.2f}%")
+            run_loss += (loss.detach() if cfg.fast_gpu else loss.item()) * bs
+            if not cfg.quiet:
+                matches = (logits.argmax(1) == y).sum()
+                correct += matches if cfg.fast_gpu else matches.item()
+                if not cfg.fast_gpu:
+                    pbar.set_postfix(avg_loss=f"{run_loss / total:.4f}", acc=f"{100 * correct / total:.2f}%")
+        average = _epoch_loss(run_loss, total, f"one-shot head epoch {ep}")
+        if not cfg.quiet:
+            cfg.info(f"[Head(SYN) ep={ep:02d}] loss={average:.4f} acc={100 * int(correct) / max(1, total):.2f}%")
+        if ep == 1 or ep % 10 == 0 or ep == cfg.head_epochs:
+            emit_progress(cfg.progress_events, "oneshot_head", epoch=ep, epochs=cfg.head_epochs,
+                          loss=average)
 
     # ---- Evaluate one-shot head on real test (all classes) ----
-    test_loader = DataLoader(
-        test_ds, batch_size=cfg.batch_size, shuffle=False,
-        num_workers=cfg.num_workers, pin_memory=pin_memory,
-        persistent_workers=(cfg.num_workers > 0),
-    )
+    test_loader = _image_loader(test_ds, cfg, device)
     head.eval()
     global_backbone.eval()
     tot = 0
     cor = 0
     run = 0.0
-    amp_enabled = bool(cfg.use_amp and str(device).startswith("cuda"))
+    dtype = _amp_dtype(device, cfg.use_amp, cfg.fast_gpu)
     with torch.no_grad():
-        pbar = tqdm(test_loader, desc="Head(EVAL real)", ncols=0, leave=False)
+        pbar = _tqdm(test_loader, "Head(EVAL real)", cfg.quiet)
         for x, y in pbar:
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True).view(-1).long()
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+            with _autocast(dtype):
                 z = F.normalize(global_backbone(x).float(), p=2, dim=1)
                 logits = head(z)
                 loss = F.cross_entropy(logits, y)
@@ -1723,7 +1877,7 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
             pbar.set_postfix(acc=f"{100*cor/max(1,tot):.2f}%")
     one_shot_test_acc = 100.0 * cor / max(1, tot)
     one_shot_test_loss = run / max(1, tot)
-    print(f"[One-shot Head EVAL] test_loss={one_shot_test_loss:.4f} test_acc={one_shot_test_acc:.2f}%")
+    cfg.info(f"[One-shot Head EVAL] test_loss={one_shot_test_loss:.4f} test_acc={one_shot_test_acc:.2f}%")
 
     # ---- Continual learning evaluation ----
     cl_result = run_continual_shared_head(
@@ -1735,9 +1889,10 @@ def main(cfg: Optional[VCLConfig] = None) -> Dict[str, Any]:
         num_classes=num_classes,
         client_gauss=client_gauss,
         cfg=cfg,
+        test_loader=test_loader,
     )
 
-    print("Federated one-shot + continual evaluation done.")
+    cfg.info("Federated one-shot + continual evaluation done.")
     return {
         "seed": cfg.seed,
         "preset": cfg.preset,

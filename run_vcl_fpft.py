@@ -4,16 +4,27 @@ import argparse
 import csv
 import json
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any
 
 import numpy as np
 
+# Keep the Phase 1 cross-checkout entry-point import format.
+# ruff: noqa: RUF100
+# isort: off
 from VCL_FPFT import VCLConfig, main as run_single_vcl
-
+# isort: on
 
 DEFAULT_SEEDS = [42, 43, 44, 45, 46]
+
+
+def _nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -51,6 +62,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable debug smoke-check mode (tiny subset, 1-2 epochs).",
     )
+
+    for option in ("fast-gpu", "quiet", "progress-events"):
+        parser.add_argument(f"--{option}", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--val-every", type=_nonnegative_int, default=None)
 
     # Phase 1 fix overrides (None means inherit from preset)
     parser.add_argument(
@@ -119,8 +134,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def build_config_from_args(args: argparse.Namespace, seed: Optional[int] = None) -> VCLConfig:
-    overrides: Dict[str, Any] = {
+def build_config_from_args(args: argparse.Namespace, seed: int | None = None) -> VCLConfig:
+    overrides: dict[str, Any] = {
         "fix_bn": args.fix_bn,
         "fix_dirichlet": args.fix_dirichlet,
         "kd_seen_only": args.kd_seen_only,
@@ -147,13 +162,17 @@ def build_config_from_args(args: argparse.Namespace, seed: Optional[int] = None)
         "use_amp": bool(args.amp),
         "replay_per_old_class": args.replay_per_old_class,
         "debug": bool(args.debug),
+        "fast_gpu": args.fast_gpu,
+        "quiet": args.quiet,
+        "progress_events": args.progress_events,
+        "val_every": args.val_every,
     }
     if seed is not None:
         overrides["seed"] = int(seed)
     return VCLConfig.from_preset(args.preset, **overrides)
 
 
-def write_seed_csv(path: Path, result: Dict[str, Any]) -> None:
+def write_seed_csv(path: Path, result: dict[str, Any]) -> None:
     cil = result.get("class_il") or {}
     til = result.get("task_il") or {}
     row = {
@@ -173,7 +192,7 @@ def write_seed_csv(path: Path, result: Dict[str, Any]) -> None:
         writer.writerow(row)
 
 
-def _extract_metric(result: Dict[str, Any], key: str) -> Optional[float]:
+def _extract_metric(result: dict[str, Any], key: str) -> float | None:
     if key in ("one_shot_test_acc", "overall_test_acc", "duration_sec"):
         val = result.get(key)
         return float(val) if val is not None else None
@@ -203,9 +222,9 @@ SUMMARY_METRICS = [
 ]
 
 
-def aggregate_seed_results(seed_results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+def aggregate_seed_results(seed_results: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Compute mean +/- std (sample std, ddof=1 when n > 1) across seed results."""
-    metrics_summary: Dict[str, Dict[str, Any]] = {}
+    metrics_summary: dict[str, dict[str, Any]] = {}
     for metric in SUMMARY_METRICS:
         vals = [v for r in seed_results if (v := _extract_metric(r, metric)) is not None]
         if not vals:
@@ -217,7 +236,7 @@ def aggregate_seed_results(seed_results: Sequence[Dict[str, Any]]) -> Dict[str, 
             "std": std,
             "min": float(np.min(arr)),
             "max": float(np.max(arr)),
-            "n_seeds": int(len(arr)),
+            "n_seeds": len(arr),
         }
     return {
         "seeds": [int(r["seed"]) for r in seed_results],
@@ -228,13 +247,13 @@ def aggregate_seed_results(seed_results: Sequence[Dict[str, Any]]) -> Dict[str, 
     }
 
 
-def _common_config_value(seed_results: Sequence[Dict[str, Any]], key: str) -> Any:
+def _common_config_value(seed_results: Sequence[dict[str, Any]], key: str) -> Any:
     """Report the effective setting only if all saved seeds agree."""
     values = {(result.get("config") or {}).get(key) for result in seed_results}
     return values.pop() if len(values) == 1 else None
 
 
-def write_json_atomic(path: Path, result: Dict[str, Any]) -> None:
+def write_json_atomic(path: Path, result: dict[str, Any]) -> None:
     payload = json.dumps(result, indent=2)
     with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False) as handle:
         temporary = Path(handle.name)
@@ -245,7 +264,7 @@ def write_json_atomic(path: Path, result: Dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def write_summary_files(output_dir: Path, summary: Dict[str, Any]) -> None:
+def write_summary_files(output_dir: Path, summary: dict[str, Any]) -> None:
     summary_json = output_dir / "summary.json"
     write_json_atomic(summary_json, summary)
 
@@ -260,39 +279,55 @@ def write_summary_files(output_dir: Path, summary: Dict[str, Any]) -> None:
 
 def run_seeds(
     args: argparse.Namespace,
-    runner_fn: Callable[[VCLConfig], Dict[str, Any]] = run_single_vcl,
-) -> Dict[str, Any]:
+    runner_fn: Callable[[VCLConfig], dict[str, Any]] = run_single_vcl,
+) -> dict[str, Any]:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    seed_results: List[Dict[str, Any]] = []
+    seed_results: list[dict[str, Any]] = []
     for seed in args.seeds:
         seed_json = out_dir / f"seed_{seed}.json"
         seed_csv = out_dir / f"seed_{seed}.csv"
 
+        cfg = build_config_from_args(args, seed=seed)
         if args.resume and seed_json.exists():
-            print(f"[Resume] Loading existing results for seed={seed} from {seed_json}")
+            cfg.info(f"[Resume] Loading existing results for seed={seed} from {seed_json}")
             result = json.loads(seed_json.read_text(encoding="utf-8"))
+            saved = result.get("config", {})
+            for key, expected, old_default in (
+                ("fast_gpu", cfg.fast_gpu, False), ("val_every", cfg.resolved_val_every, 1),
+            ):
+                actual = saved.get(key, old_default)
+                if type(actual) is not type(expected) or actual != expected:
+                    raise ValueError(f"{seed_json}: resume config mismatch for {key}")
+            event = "seed_skipped"
         else:
-            cfg = build_config_from_args(args, seed=seed)
+            cfg.progress("seed_start", seed=seed)
             t0 = time.perf_counter()
             result = runner_fn(cfg)
             result["duration_sec"] = round(time.perf_counter() - t0, 3)
             write_json_atomic(seed_json, result)
             write_seed_csv(seed_csv, result)
+            event = "seed_done"
+        fields = {key: _extract_metric(result, key) for key in (
+            "duration_sec", "one_shot_test_acc", "overall_test_acc",
+            "class_il_avg_acc", "class_il_avg_forgetting", "task_il_avg_acc",
+        )}
+        cfg.progress(event, seed=seed, **fields)
 
         seed_results.append(result)
 
     summary = aggregate_seed_results(seed_results)
     write_summary_files(out_dir, summary)
 
-    print("\n=== Aggregated Multi-Seed Summary ===")
-    for metric, stats in summary["metrics"].items():
-        print(f"  {metric}: {stats['mean']:.4f} +/- {stats['std']:.4f} (n={stats['n_seeds']})")
+    if not args.quiet:
+        print("\n=== Aggregated Multi-Seed Summary ===")
+        for metric, stats in summary["metrics"].items():
+            print(f"  {metric}: {stats['mean']:.4f} +/- {stats['std']:.4f} (n={stats['n_seeds']})")
     return summary
 
 
-def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     parser = build_parser()
     args = parser.parse_args(argv)
     return run_seeds(args)
