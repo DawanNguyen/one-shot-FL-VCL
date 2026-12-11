@@ -149,6 +149,7 @@ class VCLConfig:
     kd_seen_only: bool = True
     use_amp: bool = False
     fast_gpu: bool = False
+    compile_backbone: bool = False
     quiet: bool = False
     progress_events: bool = False
     val_every: int | None = None
@@ -593,7 +594,7 @@ class MobileNetAttentionEmbedder(nn.Module):
         f = self.features(x)  # (B, 1280, H, W)
         B, C, H, W = f.shape
         f_flat = f.view(B, C, H * W).transpose(1, 2)  # (B, N, C)
-        attn_out, _ = self.attn(f_flat, f_flat, f_flat)
+        attn_out, _ = self.attn(f_flat, f_flat, f_flat, need_weights=False)
         v = attn_out.mean(dim=1)  # (B, C)
         z = self.fc(v)
         z = self.neck(z)
@@ -816,7 +817,7 @@ def _resize_normalize(images):
     if images.shape[1] == 1:
         images = images.expand(-1, 3, -1, -1)
     images = F.interpolate(images, size=(224, 224), mode="bilinear",
-                           align_corners=False, antialias=True)
+                           align_corners=False, antialias=max(images.shape[-2:]) > 224)
     images.sub_(0.5).div_(0.5)
     if images.is_cuda:
         images = images.contiguous(memory_format=torch.channels_last)
@@ -903,19 +904,20 @@ def make_client_loaders(
 def train_embedder_ce(
     backbone, clf, train_loader, val_loader, epochs=EPOCHS_EMB, lr=LR_EMB,
     device=DEVICE, use_amp=False, *, fast_gpu=False, val_every=None, quiet=False,
-    epoch_callback=None,
+    epoch_callback=None, training_forward=None,
 ):
     def cross_entropy(z, y):
         return F.cross_entropy(clf(z), y)
 
     _train_embedder(backbone, clf, train_loader, val_loader, cross_entropy, cross_entropy,
-                    epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback)
+                    epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback,
+                    training_forward=training_forward)
 
 
 def train_embedder_vpnca(
     backbone, vpnca, train_loader, val_loader, present_classes, num_client_samples,
     epochs=EPOCHS_EMB, lr=LR_EMB, device=DEVICE, use_amp=False, *, fast_gpu=False,
-    val_every=None, quiet=False, epoch_callback=None,
+    val_every=None, quiet=False, epoch_callback=None, training_forward=None,
 ):
     present_classes = torch.as_tensor(present_classes, dtype=torch.long, device=device)
 
@@ -924,14 +926,15 @@ def train_embedder_vpnca(
 
     _train_embedder(backbone, vpnca, train_loader, val_loader, proxy_loss, vpnca.eval_loss,
                     epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback,
-                    clip=True)
+                    clip=True, training_forward=training_forward)
 
 
 def _train_embedder(backbone, classifier, train_loader, val_loader, train_loss, val_loss,
                     epochs, lr, device, use_amp, fast_gpu, val_every, quiet, epoch_callback,
-                    *, clip=False):
+                    *, clip=False, training_forward=None):
     backbone.to(device)
     classifier.to(device)
+    forward = backbone if training_forward is None else training_forward
     interval = VCLConfig(fast_gpu=fast_gpu, val_every=val_every).resolved_val_every
     dtype = _amp_dtype(device, use_amp, fast_gpu)
     scaler = _grad_scaler(dtype)
@@ -951,7 +954,7 @@ def _train_embedder(backbone, classifier, train_loader, val_loader, train_loss, 
             y = y.to(device, non_blocking=True).reshape(-1).long()
             opt.zero_grad(set_to_none=True)
             with _autocast(dtype):
-                loss = train_loss(backbone(x), y)
+                loss = train_loss(forward(x), y)
             if clip and not fast_gpu and not torch.isfinite(loss):
                 raise FloatingPointError(f"Nonfinite VPNCA loss in epoch {epoch}")
             if scaler is None:
@@ -1604,25 +1607,97 @@ def main(cfg: VCLConfig | None = None) -> dict[str, Any]:
         torch.set_float32_matmul_precision(precision)
 
 
+def _backbone_snapshot(backbone):
+    return {key: value.to("cpu", copy=True) for key, value in backbone.state_dict().items()}
+
+
+def _train_client_backbones(
+    cfg, make_backbone, new_backbone, train_loaders, val_loaders, label_counts,
+    num_classes, vpnca_options,
+):
+    if cfg.local_loss not in ("ce", "vpnca"):
+        raise ValueError("local_loss must be 'ce' or 'vpnca'")
+
+    training_forward = None
+    if cfg.compile_backbone:
+        raw = new_backbone()
+        # All backbone initializations precede the classifiers and the training draws.
+        # Later temporary models stay on CPU because only their initialized state is needed.
+        states = [_backbone_snapshot(raw)]
+        for _ in range(1, cfg.num_clients):
+            states.append(_backbone_snapshot(make_backbone()))
+        backbones = [raw] * cfg.num_clients
+        if torch.device(cfg.device).type == "cuda" and callable(compile_model := getattr(torch, "compile", None)):
+            training_forward = compile_model(raw, mode="default", dynamic=True)
+    else:
+        backbones = [new_backbone() for _ in range(cfg.num_clients)]
+
+    if cfg.local_loss == "ce":
+        classifiers = [CEClassifier(cfg.embed_dim, num_classes).to(cfg.device) for _ in backbones]
+
+    def report_epoch(client, epoch, loss):
+        cfg.progress("client_epoch", client=client + 1, num_clients=cfg.num_clients,
+                     epoch=epoch, epochs=cfg.epochs_emb, loss=loss)
+
+    training_options = {"epochs": cfg.epochs_emb, "lr": cfg.lr_emb, "device": cfg.device,
+                        "use_amp": cfg.use_amp, "fast_gpu": cfg.fast_gpu,
+                        "val_every": cfg.val_every, "quiet": cfg.quiet}
+
+    for cid, backbone in enumerate(backbones):
+        if cfg.compile_backbone:
+            # Copy weights and BN buffers into the existing tensors so strides and
+            # Dynamo's parameter identities stay stable. Local training resets modes.
+            backbone.load_state_dict(states[cid])
+            backbone.zero_grad(set_to_none=True)
+        options = {
+            **training_options,
+            "training_forward": training_forward,
+            "epoch_callback": lambda epoch, loss, client=cid: report_epoch(client, epoch, loss),
+        }
+        if cfg.local_loss == "ce":
+            cfg.info(f"\n--- Client {cid} (CE) ---")
+            train_embedder_ce(backbone, classifiers[cid], train_loaders[cid], val_loaders[cid], **options)
+        else:
+            cfg.info(f"\n--- Client {cid} (VPNCA) ---")
+            counts = label_counts[cid]
+            vpnca = VariationalProxyNCA(num_classes, cfg.embed_dim, **vpnca_options)
+            train_embedder_vpnca(
+                backbone, vpnca, train_loaders[cid], val_loaders[cid],
+                np.flatnonzero(counts), int(counts.sum()), **options,
+            )
+        if cfg.compile_backbone:
+            states[cid] = _backbone_snapshot(backbone)
+
+    return states if cfg.compile_backbone else [backbone.state_dict() for backbone in backbones]
+
+
+@torch.no_grad()
+def _load_fedavg(backbone, states, device):
+    average = {}
+    for key, value in states[0].items():
+        if value.dtype.is_floating_point:
+            # Reduce on the same device and in the same client order as the eager path.
+            average[key] = torch.stack([state[key].to(device) for state in states]).mean(0)
+        else:
+            average[key] = value
+    backbone.load_state_dict(average)
+
+
 def _run(cfg: VCLConfig) -> dict[str, Any]:
     set_seed(cfg.seed)
     device = cfg.device
     pin_memory = torch.device(device).type == "cuda"
     fast_cuda = cfg.fast_gpu and pin_memory
 
-    def new_backbone():
-        model = MobileNetAttentionEmbedder(
+    def make_backbone():
+        return MobileNetAttentionEmbedder(
             cfg.embed_dim, cfg.backbone_trainable, in_channels=3, fix_bn=cfg.fix_bn,
-        ).to(device)
+        )
+
+    def new_backbone():
+        model = make_backbone().to(device)
         return model.to(memory_format=torch.channels_last) if fast_cuda else model
 
-    def report_epoch(client, epoch, loss):
-        emit_progress(cfg.progress_events, "client_epoch", client=client + 1,
-                      num_clients=cfg.num_clients, epoch=epoch, epochs=cfg.epochs_emb, loss=loss)
-
-    training_options = {"epochs": cfg.epochs_emb, "lr": cfg.lr_emb, "device": device,
-                            "use_amp": cfg.use_amp, "fast_gpu": cfg.fast_gpu,
-                            "val_every": cfg.val_every, "quiet": cfg.quiet}
     cfg.info(f"Using device: {device} | preset={cfg.preset} | fix_bn={cfg.fix_bn} | "
           f"fix_dirichlet={cfg.fix_dirichlet} | kd_seen_only={cfg.kd_seen_only} | "
           f"per_class_synth={cfg.per_class_synth} | debug={cfg.debug}")
@@ -1701,8 +1776,7 @@ def _run(cfg: VCLConfig) -> dict[str, Any]:
           f"alpha={cfg.alpha} | rounds={cfg.num_rounds} | partition={cfg.partition_mode}")
     cfg.info(f"Local LR={cfg.lr_emb:g} | FIT_MODE={cfg.fit_mode} | head={'cosine' if cfg.use_cosine_head else 'linear'}")
 
-    if cfg.local_loss not in ("ce", "vpnca"):
-        raise ValueError("local_loss must be 'ce' or 'vpnca'")
+    # ---- Local training ----
     vpnca_options = {
         "mc_samples": cfg.vpnca_mc_samples,
         "prior_std": cfg.resolved_vpnca_prior_std,
@@ -1710,39 +1784,14 @@ def _run(cfg: VCLConfig) -> dict[str, Any]:
         "kl_weight": cfg.vpnca_kl_weight,
         "scale": cfg.vpnca_scale,
     }
-
-    # ---- Local training ----
-    client_backbones = [new_backbone() for _ in range(cfg.num_clients)]
-    if cfg.local_loss == "ce":
-        client_clfs = [CEClassifier(cfg.embed_dim, num_classes).to(device) for _ in range(cfg.num_clients)]
-        for cid in range(cfg.num_clients):
-            cfg.info(f"\n--- Client {cid} (CE) ---")
-            train_embedder_ce(
-                client_backbones[cid], client_clfs[cid],
-                client_tr_loaders[cid], client_va_loaders[cid],
-                epoch_callback=lambda epoch, loss, client=cid: report_epoch(client, epoch, loss),
-                **training_options
-            )
-    else:
-        for cid, counts in enumerate(client_label_counts):
-            cfg.info(f"\n--- Client {cid} (VPNCA) ---")
-            vpnca = VariationalProxyNCA(num_classes, cfg.embed_dim, **vpnca_options)
-            train_embedder_vpnca(
-                client_backbones[cid], vpnca, client_tr_loaders[cid], client_va_loaders[cid],
-                np.flatnonzero(counts), int(counts.sum()),
-                epoch_callback=lambda epoch, loss, client=cid: report_epoch(client, epoch, loss),
-                **training_options,
-            )
+    states = _train_client_backbones(
+        cfg, make_backbone, new_backbone, client_tr_loaders, client_va_loaders,
+        client_label_counts, num_classes, vpnca_options,
+    )
 
     emit_progress(cfg.progress_events, "fedavg")
     global_backbone = new_backbone()
-    with torch.no_grad():
-        avg = {}
-        keys = client_backbones[0].state_dict().keys()
-        for k in keys:
-            ts = [m.state_dict()[k] for m in client_backbones]
-            avg[k] = torch.stack(ts).mean(0) if ts[0].dtype.is_floating_point else ts[0]
-        global_backbone.load_state_dict(avg)
+    _load_fedavg(global_backbone, states, device)
 
     # ---- Fit per-client class Gaussians on embeddings ----
     emit_progress(cfg.progress_events, "gaussians")

@@ -63,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable debug smoke-check mode (tiny subset, 1-2 epochs).",
     )
 
-    for option in ("fast-gpu", "quiet", "progress-events"):
+    for option in ("fast-gpu", "compile-backbone", "quiet", "progress-events"):
         parser.add_argument(f"--{option}", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--val-every", type=_nonnegative_int, default=None)
 
@@ -163,6 +163,7 @@ def build_config_from_args(args: argparse.Namespace, seed: int | None = None) ->
         "replay_per_old_class": args.replay_per_old_class,
         "debug": bool(args.debug),
         "fast_gpu": args.fast_gpu,
+        "compile_backbone": args.compile_backbone,
         "quiet": args.quiet,
         "progress_events": args.progress_events,
         "val_every": args.val_every,
@@ -296,6 +297,7 @@ def run_seeds(
             saved = result.get("config", {})
             for key, expected, old_default in (
                 ("fast_gpu", cfg.fast_gpu, False), ("val_every", cfg.resolved_val_every, 1),
+                ("compile_backbone", cfg.compile_backbone, False),
             ):
                 actual = saved.get(key, old_default)
                 if type(actual) is not type(expected) or actual != expected:

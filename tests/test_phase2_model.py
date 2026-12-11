@@ -1,5 +1,6 @@
 """CPU regression tests for Phase 2 model and CLI behavior."""
 
+import json
 import math
 from contextlib import nullcontext
 from copy import deepcopy
@@ -447,3 +448,157 @@ def test_fused_adamw_fallback_keeps_all_parameters(monkeypatch):
     assert vcl._adamw(model.parameters(), device="cuda", fast_gpu=True) == "ordinary optimizer"
     expected = tuple(map(id, model.parameters()))
     assert calls == [(expected, True), (expected, False)]
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("height,width", [(28, 28), (224, 225), (225, 28)])
+def test_resize_antialias_policy_and_parity(monkeypatch, channels, height, width):
+    images = torch.randint(256, (2, channels, height, width), dtype=torch.uint8)
+    interpolate = F.interpolate
+    antialias = []
+
+    def record(*args, **kwargs):
+        antialias.append(kwargs["antialias"])
+        return interpolate(*args, **kwargs)
+
+    monkeypatch.setattr(F, "interpolate", record)
+    actual = vcl._resize_normalize(images)
+    assert antialias == [max(height, width) > 224]
+    expected = interpolate(
+        images.float().expand(-1, 3, -1, -1) / 255,
+        size=(224, 224), mode="bilinear", align_corners=False, antialias=True,
+    ) * 2 - 1
+    assert (actual - expected).abs().max().item() < 1e-5
+
+
+def test_sdpa_output_and_dynamic_fullgraph_after_client_weight_reset():
+    from torch._dynamo.testing import CompileCounter
+
+    def make_backbone():
+        return MobileNetAttentionEmbedder(8, fix_bn=True, pretrained=False).to(
+            memory_format=torch.channels_last,
+        )
+
+    raw = make_backbone().train()
+    counter = CompileCounter()
+    compiled = torch.compile(raw, backend=counter, fullgraph=True, dynamic=True)
+    for batches in ((4, 3, 1), (3, 4, 1)):
+        raw.load_state_dict(make_backbone().state_dict())
+        for size in batches:
+            images = torch.randn(size, 3, 224, 224).contiguous(memory_format=torch.channels_last)
+            tokens = raw.features(images).flatten(2).transpose(1, 2)
+            reference, _ = raw.attn(tokens, tokens, tokens, need_weights=True)
+            expected = raw.neck(raw.fc(reference.mean(dim=1)))
+            actual = raw(images)
+            assert (actual - expected).abs().max().item() < 1e-5
+            assert (compiled(images) - actual).abs().max().item() < 1e-5
+            # Dynamo specializes the singleton batch. Every other batch shares a trace.
+            assert counter.frame_count == (1 if batches[0] == 4 and size > 1 else 2)
+
+
+@pytest.mark.parametrize("local_loss", ["ce", "vpnca"])
+def test_cpu_client_reuse_preserves_rng_optimizer_isolation_and_fedavg(monkeypatch, local_loss):
+    def make_backbone():
+        return nn.Sequential(
+            nn.Conv2d(3, 4, 3), nn.BatchNorm2d(4), nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(), nn.Dropout(.2),
+        )
+
+    def new_backbone():
+        raw = make_backbone().to(memory_format=torch.channels_last)
+        backbones.append(raw)
+        return raw
+
+    adamw = vcl._adamw
+
+    def record_optimizer(params, **options):
+        assert all(p.grad is None for p in params)
+        opt = adamw(params, **options)
+        assert not opt.state
+        optimizers.append(opt)
+        return opt
+
+    monkeypatch.setattr(vcl, "_adamw", record_optimizer)
+    monkeypatch.setattr(torch, "compile", lambda *_a, **_kw: pytest.fail("CPU compile called"))
+    loaders = [
+        DataLoader(TensorDataset(torch.randn(size, 3, 8, 8), torch.arange(size) % 2), batch_size=4, shuffle=True)
+        for size in (7, 9, 5)
+    ]
+    counts = [np.bincount(loader.dataset.tensors[1].numpy()) for loader in loaders]
+    results, rng = [], []
+    for reuse in (False, True):
+        backbones, optimizers = [], []
+        torch.manual_seed(812)
+        cfg = vcl.VCLConfig(device="cpu", compile_backbone=reuse, num_clients=3, embed_dim=4,
+                            epochs_emb=1, local_loss=local_loss, fast_gpu=True, quiet=True)
+        results.append(vcl._train_client_backbones(
+            cfg, make_backbone, new_backbone, loaders, loaders, counts, 2, {},
+        ))
+        rng.append(torch.random.get_rng_state())
+        assert len(backbones) == (1 if reuse else 3)
+        assert len(set(optimizers)) == 3
+        for cid, optimizer in enumerate(optimizers):
+            raw = backbones[0 if reuse else cid]
+            params = tuple(optimizer.param_groups[0]["params"])
+            raw_params = tuple(raw.parameters())
+            assert tuple(map(id, params[:len(raw_params)])) == tuple(map(id, raw_params))
+            assert raw[0].weight.is_contiguous(memory_format=torch.channels_last)
+            assert optimizer.state[raw[0].weight]["step"].item() == len(loaders[cid])
+
+    assert torch.equal(*rng)
+    default, reused = results
+    for original, snapshot in zip(default, reused, strict=True):
+        assert original.keys() == snapshot.keys()
+        for key, value in snapshot.items():
+            assert value.device.type == "cpu" and not key.startswith("_orig_mod.")
+            assert torch.equal(original[key], value)
+    assert not torch.equal(reused[0]["0.weight"], reused[1]["0.weight"])
+    assert not torch.equal(reused[0]["1.num_batches_tracked"], reused[1]["1.num_batches_tracked"])
+    global_model = make_backbone()
+    vcl._load_fedavg(global_model, reused, "cpu")
+    for key, averaged in global_model.state_dict().items():
+        values = [state[key] for state in default]
+        expected = torch.stack(values).mean(0) if averaged.is_floating_point() else values[0]
+        assert torch.equal(averaged, expected)
+
+
+@pytest.mark.parametrize("compile_available", [False, True])
+def test_cuda_wraps_only_the_training_forward_once_per_seed(monkeypatch, compile_available):
+    compiles, trained = [], []
+
+    def compile_model(raw, **kwargs):
+        compiles.append((raw, kwargs))
+        return raw.forward
+
+    def train(raw, _proxy, *_args, training_forward, **_options):
+        trained.append((raw, training_forward))
+
+    monkeypatch.setattr(torch, "compile", compile_model if compile_available else None)
+    monkeypatch.setattr(vcl, "train_embedder_vpnca", train)
+
+    def factory():
+        return nn.Linear(2, 2)
+
+    for seed in (42, 43):
+        cfg = vcl.VCLConfig(device="cuda", compile_backbone=True, seed=seed, local_loss="vpnca",
+                            num_clients=3, embed_dim=2, quiet=True)
+        vcl._train_client_backbones(cfg, factory, factory, [None] * 3, [None] * 3, [np.ones(2)] * 3, 2, {})
+        raw = trained[0][0]
+        expected = raw.forward if compile_available else None
+        assert trained == [(raw, expected)] * 3
+        trained.clear()
+    assert len(compiles) == (2 if compile_available else 0)
+    if compile_available:
+        assert compiles[0][0] is not compiles[1][0]
+        assert all(options == {"mode": "default", "dynamic": True} for _, options in compiles)
+
+
+def test_compile_option_defaults_serialization_and_resume(tmp_path):
+    parser = build_parser()
+    for flags, expected in (([], False), (["--compile-backbone"], True), (["--no-compile-backbone"], False)):
+        cfg = build_config_from_args(parser.parse_args(flags))
+        assert cfg.compile_backbone is cfg.to_dict()["compile_backbone"] is expected
+    for config in ({}, {"compile_backbone": False}):
+        (tmp_path / "seed_42.json").write_text(json.dumps({"config": config}), encoding="utf-8")
+        with pytest.raises(ValueError, match="resume config mismatch for compile_backbone"):
+            runner.main(["--seeds", "42", "--compile-backbone", "--output-dir", str(tmp_path)])
