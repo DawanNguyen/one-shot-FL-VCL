@@ -20,6 +20,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from tqdm.auto import tqdm
 
 try:
     from . import VCL_FPFT as vcl
@@ -268,14 +269,19 @@ def client_seconds(dataset: str, epochs: int = 50, speed: float = IMAGES_PER_SEC
     return DATASETS[dataset][0] * epochs / speed
 
 
-def check_result(path: Path, cfg: fa.FaithfulConfig) -> dict[str, Any] | None:
-    """A finished result for this exact configuration, None if absent. A different one raises."""
+def result_state(path: Path, cfg: fa.FaithfulConfig) -> tuple[str, dict[str, Any] | None]:
+    """("missing" | "current" | "stale_server_code", stored result).
+
+    A result made under another configuration or other client code raises, because its
+    clients are not the ones this run would use. A result that differs only in the server
+    code (or has no server code fingerprint, as older results) is "stale_server_code": the
+    server job reruns from the saved clients and replaces it."""
     if not path.is_file():
-        return None
+        return "missing", None
     try:
         stored = json.loads(path.read_text(encoding="utf-8"))
     except ValueError:
-        return None  # a partial file: run again
+        return "missing", None  # a partial file: run again
     expected = cfg.to_dict()
     same = (stored.get("config", {}).get("client") == expected["client"]
             and stored.get("config", {}).get("server") == expected["server"]
@@ -285,7 +291,16 @@ def check_result(path: Path, cfg: fa.FaithfulConfig) -> dict[str, Any] | None:
             f"{path} was produced with another configuration or client code. "
             "Use a new Drive folder or set CLEAN_STAGE to delete this stage and rerun."
         )
-    return stored
+    if stored.get("code", {}).get("server_code_fingerprint") != fa.server_code_fingerprint():
+        return "stale_server_code", stored
+    return "current", stored
+
+
+def check_result(path: Path, cfg: fa.FaithfulConfig) -> dict[str, Any] | None:
+    """The finished, current result for this configuration, else None (absent, partial or
+    made by older server code). A different configuration or client code raises."""
+    state, stored = result_state(path, cfg)
+    return stored if state == "current" else None
 
 
 @dataclass
@@ -338,6 +353,64 @@ def remaining_work(plan: StagePlan, store: Store, runtime: fa.RuntimeConfig, *, 
 
 
 # =========================================================
+# Progress bars
+# =========================================================
+class Progress:
+    """Two tqdm.auto bars, so they also draw in a notebook where stderr is not a terminal.
+
+    The stage bar counts jobs and shows elapsed and remaining time. The job bar shows the
+    client and epoch while training, and the reading step while on the server, with the
+    latest loss. Updates come from callbacks that only pass values the code already has."""
+
+    def __init__(self, total_jobs: int, enabled: bool = True):
+        self.enabled = enabled
+        self.stage_bar = tqdm(total=total_jobs, desc="Stage jobs", unit="job", disable=not enabled,
+                              leave=True, dynamic_ncols=True)
+        self.job_bar = None
+
+    def begin(self, label: str, total: int) -> None:
+        self.end()
+        self.job_bar = tqdm(total=max(1, total), desc=label, unit="step", disable=not self.enabled,
+                            leave=False, dynamic_ncols=True)
+
+    def end(self) -> None:
+        if self.job_bar is not None:
+            self.job_bar.close()
+            self.job_bar = None
+
+    def job_done(self) -> None:
+        self.end()
+        self.stage_bar.update(1)
+
+    def write(self, line: str) -> None:
+        if self.enabled:
+            tqdm.write(line)
+        else:
+            print(line)
+
+    def close(self) -> None:
+        self.end()
+        self.stage_bar.close()
+
+    def __call__(self, event: str, **fields: Any) -> None:
+        bar = self.job_bar
+        if bar is None:
+            return
+        if event == "client_epoch":
+            bar.set_postfix(client=f"{fields['client'] + 1}/5", loss=f"{fields['loss']:.4f}")
+            bar.update(1)
+        elif event == "client_reused":
+            bar.set_postfix(client=f"{fields['client'] + 1}/5", loss="reused")
+            bar.update(fields["epochs"])
+        elif event == "epoch":
+            bar.set_postfix(task=f"{fields['task']}/{fields['tasks']}", epoch=fields["epoch"],
+                            loss=f"{fields['loss']:.4f}")
+        elif event == "step":
+            bar.set_postfix(step=fields["label"], refresh=False)
+            bar.update(1)
+
+
+# =========================================================
 # Running a stage
 # =========================================================
 @dataclass
@@ -349,64 +422,85 @@ class StageRun:
 
 
 def run_stage(stage: str, root: str | Path, *, debug: bool = False, runtime: fa.RuntimeConfig | None = None,
-              clean: bool = False, log=print) -> StageRun:
-    """Run what is missing. Finished clients and finished results are skipped."""
+              clean: bool = False, log=print, progress: bool = True) -> StageRun:
+    """Run what is missing. Finished clients and finished results are skipped. Results made
+    by older server code are rerun from the saved clients. GPU speed settings are on for the
+    whole run. `progress` draws the stage and job bars; one line is logged per finished job."""
     plan = stage_plan(stage)
     if debug:
         plan = limit_for_debug(plan)
     runtime = runtime or runtime_config(debug=debug)
+    with fa._cuda_fast_mode(fa.FaithfulConfig(runtime=runtime)):
+        return _run_stage(stage, plan, root, debug, runtime, clean, log, progress)
+
+
+def _run_stage(stage: str, plan: StagePlan, root: str | Path, debug: bool, runtime: fa.RuntimeConfig,
+               clean: bool, log, progress: bool) -> StageRun:
     store = Store(root, stage)
     if clean:
         store.clean()
     todo = remaining_work(plan, store, runtime, debug=debug)
     log(f"{stage} | debug={debug} | {len(plan.clients)} client jobs, {len(plan.servers)} server jobs")
     log(todo.describe())
-    started = time.perf_counter()
-    results: dict[str, dict[str, Any]] = {}
-    ran, skipped = [], []
-    data_cache: dict[tuple, fa.DataBundle] = {}
-    by_client: dict[ClientJob, list[ServerJob]] = {}
-    for server in plan.servers:
-        by_client.setdefault(server.client, []).append(server)
-    for client in plan.clients:
-        servers = by_client.get(client, [])
-        configs = {s.key: job_config(client, s, runtime, debug=debug) for s in servers}
-        for s in servers:
-            stored = check_result(store.result_path(s), configs[s.key])
-            if stored is not None:
-                results[s.key] = stored
-                skipped.append(s.key)
-        pending = [s for s in servers if s.key not in results]
-        if not pending:
-            continue
-        base = job_config(client, None, runtime, debug=debug)
-        data_key = (base.client.dataset, base.client.seed if base.client.dataset == "synthetic" else 0)
-        if data_key not in data_cache:
-            data_cache.clear()
-            data_cache[data_key] = fa.load_data(base.client, runtime)
-        data = data_cache[data_key]
-        def tb_runtime(name: str) -> fa.RuntimeConfig:
-            return replace(runtime, tb_logdir=str(store.tb_dir(name))) if runtime.tb_logdir else runtime
+    bars = Progress(len(todo.client_jobs) + len(todo.server_jobs), enabled=progress)
+    say = bars.write if (progress and log is print) else log
+    try:
+        started = time.perf_counter()
+        results: dict[str, dict[str, Any]] = {}
+        ran, skipped = [], []
+        data_cache: dict[tuple, fa.DataBundle] = {}
+        by_client: dict[ClientJob, list[ServerJob]] = {}
+        for server in plan.servers:
+            by_client.setdefault(server.client, []).append(server)
+        for client in plan.clients:
+            servers = by_client.get(client, [])
+            configs = {s.key: job_config(client, s, runtime, debug=debug) for s in servers}
+            for s in servers:
+                state, stored = result_state(store.result_path(s), configs[s.key])
+                if state == "current":
+                    results[s.key] = stored
+                    skipped.append(s.key)
+                elif state == "stale_server_code":
+                    say(f"{s.key}: server code changed since this result was made, "
+                        "rerunning it from the saved clients")
+            pending = [s for s in servers if s.key not in results]
+            if not pending:
+                continue
+            base = job_config(client, None, runtime, debug=debug)
+            data_key = (base.client.dataset, base.client.seed if base.client.dataset == "synthetic" else 0)
+            if data_key not in data_cache:
+                data_cache.clear()
+                data_cache[data_key] = fa.load_data(base.client, runtime)
+            data = data_cache[data_key]
+            def tb_runtime(name: str) -> fa.RuntimeConfig:
+                return replace(runtime, tb_logdir=str(store.tb_dir(name))) if runtime.tb_logdir else runtime
 
-        client_cfg = replace(base, runtime=tb_runtime(client.key))
-        with vcl.tensorboard_writer(client_cfg.to_vcl()) as writer:
-            report = fa.run_client_stage(client_cfg, store.client_dir(client), data=data, writer=writer)
-        log(f"{client.key}: clients trained {report.trained} reused {report.reused}")
-        for server in pending:
-            cfg = configs[server.key]
-            cfg = replace(cfg, runtime=tb_runtime(server.key))
-            tick = time.perf_counter()
-            with vcl.tensorboard_writer(cfg.to_vcl()) as writer:
-                result = fa.run_server_stage(cfg, store.client_dir(client), data=data, writer=writer,
-                                             report=report)
-            result.update({"stage": stage, "job": server.key, "client_variant": client.variant,
-                           "partition": client.partition, "server_name": server.name,
-                           "num_tasks": server.num_tasks, "debug": debug})
-            store.result_path(server).parent.mkdir(parents=True, exist_ok=True)
-            fa._atomic_write_json(result, store.result_path(server))
-            results[server.key] = result
-            ran.append(server.key)
-            log(f"{server.key}: {time.perf_counter() - tick:.0f} s")
+            client_cfg = replace(base, runtime=tb_runtime(client.key))
+            bars.begin(f"{client.key} clients", 5 * client_cfg.client.epochs)
+            with vcl.tensorboard_writer(client_cfg.to_vcl()) as writer:
+                report = fa.run_client_stage(client_cfg, store.client_dir(client), data=data, writer=writer,
+                                             progress=bars)
+            bars.job_done()
+            say(f"{client.key}: clients trained {report.trained} reused {report.reused}")
+            for server in pending:
+                cfg = configs[server.key]
+                cfg = replace(cfg, runtime=tb_runtime(server.key))
+                tick = time.perf_counter()
+                bars.begin(f"{server.key} server", fa.server_progress_steps(cfg.server))
+                with vcl.tensorboard_writer(cfg.to_vcl()) as writer:
+                    result = fa.run_server_stage(cfg, store.client_dir(client), data=data, writer=writer,
+                                                 report=report, progress=bars)
+                result.update({"stage": stage, "job": server.key, "client_variant": client.variant,
+                               "partition": client.partition, "server_name": server.name,
+                               "num_tasks": server.num_tasks, "debug": debug})
+                store.result_path(server).parent.mkdir(parents=True, exist_ok=True)
+                fa._atomic_write_json(result, store.result_path(server))
+                results[server.key] = result
+                ran.append(server.key)
+                bars.job_done()
+                say(f"{server.key}: {time.perf_counter() - tick:.0f} s")
+    finally:
+        bars.close()
     return StageRun(results, ran, skipped, time.perf_counter() - started)
 
 
@@ -435,7 +529,14 @@ def smoke_verdict(results: list[dict[str, Any]]) -> tuple[bool, str]:
 def measure_speed(cfg: fa.FaithfulConfig, data: fa.DataBundle, *, steps: int = 200, warmup: int = 10
                   ) -> dict[str, float]:
     """Time client training steps and split them: data, backbone forward, proxy loss, backward,
-    clip and optimizer. Uses the same loader, AMP and compile settings as the client stage."""
+    clip and optimizer. Uses the same loader, AMP and compile settings, and the same GPU
+    speed switch, as the client stage."""
+    with fa._cuda_fast_mode(cfg):
+        return _measure_speed(cfg, data, steps, warmup)
+
+
+def _measure_speed(cfg: fa.FaithfulConfig, data: fa.DataBundle, steps: int, warmup: int
+                   ) -> dict[str, float]:
     client, runtime = cfg.client, cfg.runtime
     device = runtime.device
     cuda = torch.device(device).type == "cuda"

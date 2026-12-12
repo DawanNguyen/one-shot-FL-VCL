@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover - script execution without the package
 
 FAITHFUL_VERSION = "0a.1"
 CLIENT_CODE_VERSION = "1"
+SERVER_CODE_VERSION = "1"
 ARTIFACT_FORMAT = 1
 RESULT_SCHEMA = "vcl-fpft-faithful/1"
 READINGS = ("A", "B_local", "B_ensemble", "C")
@@ -421,6 +422,32 @@ def client_code_fingerprint() -> str:
     return digest.hexdigest()[:16]
 
 
+def _server_code_objects() -> tuple[Any, ...]:
+    """Everything that decides a server result: the reading code here and the reused helpers."""
+    return (
+        vcl.VariationalProxyNCA, vcl.ResidentBatches, vcl._resize_normalize, vcl._adamw,
+        vcl._fit_one_shot_head, vcl.fit_feature_gaussians_vpnca_full,
+        vcl.make_synth_loader_weighted_subset, vcl._make_synthetic_batches, vcl.make_head,
+        vcl.CosineHead, vcl.LinearHead, vcl._head_initial_means, vcl._mixed_class_prior,
+        vcl._load_fedavg, vcl.collect_embeddings, vcl.mask_logits_to_classes, vcl.cycle_loader,
+        vcl._epoch_loss, vcl.build_class_incremental_tasks,
+        derive_seed, rng_scope, make_batches, partition_clients, new_backbone, make_backbone,
+        TinyEmbedder, kd_loss, split_tasks, paper_cl_metrics, mean_pairwise_cosine, EncoderSet,
+        cached_predictions, embed_split, encode_eval_splits, average_state_backbone,
+        agg_from_artifacts, footnote2_fit, set_head_rows, apply_footnote2, class_prior,
+        cfg_for_prior, _make_head, train_one_shot_head, run_continual, _reading_record,
+        _mean_records, _one_shot_scores, run_server_stage, refit_in_averaged_space,
+    )
+
+
+def server_code_fingerprint() -> str:
+    """Hash of the source that decides a server result. Client code is not part of it."""
+    digest = hashlib.sha256(SERVER_CODE_VERSION.encode())
+    for item in _server_code_objects():
+        digest.update(inspect.getsource(item).encode())
+    return digest.hexdigest()[:16]
+
+
 def config_fingerprint(cfg: FaithfulConfig, data_id: str) -> str:
     payload = {
         "format": ARTIFACT_FORMAT,
@@ -462,8 +489,22 @@ def code_version() -> dict[str, Any]:
         "git_sha": git("rev-parse", "HEAD"),
         "git_dirty": None if status is None else bool(status),
         "client_code_fingerprint": client_code_fingerprint(),
+        "server_code_fingerprint": server_code_fingerprint(),
         "faithful_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16],
     }
+
+
+def notify(progress, event: str, **fields: Any) -> None:
+    """Call an optional progress callback. It only reads values the code already computed."""
+    if progress is not None:
+        progress(event, **fields)
+
+
+def server_progress_steps(server: ServerConfig) -> int:
+    """Steps of one server job: encode, one-shot head and T tasks, once for the local-mixture
+    readings and once for reading C (refit, one-shot head and T tasks)."""
+    groups = int(bool(set(server.readings) & {"A", "B_local", "B_ensemble"})) + int("C" in server.readings)
+    return groups * (2 + server.num_tasks)
 
 
 # =========================================================
@@ -660,7 +701,7 @@ def train_embedder_vpnca(*args, **kwargs):
 
 def run_client_stage(
     cfg: FaithfulConfig, client_dir: str | Path, *, data: DataBundle | None = None,
-    overwrite: bool = False, writer=None, clients: list[int] | None = None,
+    overwrite: bool = False, writer=None, clients: list[int] | None = None, progress=None,
 ) -> ClientStageReport:
     """Train the missing clients. A finished client is reused, an interrupted one is retrained."""
     client_dir = Path(client_dir)
@@ -686,6 +727,7 @@ def run_client_stage(
             if _check_shapes(artifact, data.num_classes, cfg.client.embed_dim):
                 artifacts[cid] = artifact
                 reused.append(cid)
+                notify(progress, "client_reused", client=cid, epochs=cfg.client.epochs)
                 continue
         path.unlink(missing_ok=True)  # partial or malformed: retrain
         if backbone is None:
@@ -698,8 +740,13 @@ def run_client_stage(
         artifact = train_client(
             cfg, data, cid, train_parts[cid], val_parts[cid], initial, backbone, fingerprint,
             training_forward=training_forward, writer=writer,
+            step_log=None if progress is None else (
+                lambda client_id, epoch, loss: progress(
+                    "client_epoch", client=client_id, epoch=epoch, epochs=cfg.client.epochs, loss=loss)
+            ),
         )
         _save_artifact(path, artifact)
+        notify(progress, "client_done", client=cid)
         artifacts[cid] = artifact
         trained.append(cid)
     return ClientStageReport(config_fp, initial, [artifacts[c] for c in sorted(artifacts)], trained, reused)
@@ -935,7 +982,7 @@ def train_one_shot_head(
 def run_continual(
     cfg: FaithfulConfig, agg: dict[int, list], prior: torch.Tensor, num_classes: int,
     task_splits: list[list[int]], encoders: dict[str, EncoderSet], seed: int, *, writer=None,
-    tag: str = "",
+    tag: str = "", progress=None,
 ) -> dict[str, Any]:
     """Continual head training with replay and KD. Returns the matrices per evaluator."""
     server, runtime = cfg.server, cfg.runtime
@@ -1004,8 +1051,10 @@ def run_continual(
                     opt.step()
                     total += loss.detach() * y_cur.numel()
                     count += y_cur.numel()
-                vcl._epoch_loss(total, count, f"continual task {task_id + 1} epoch {epoch + 1}")
+                epoch_loss = vcl._epoch_loss(total, count, f"continual task {task_id + 1} epoch {epoch + 1}")
+                notify(progress, "epoch", loss=epoch_loss, task=task_id + 1, tasks=num_tasks, epoch=epoch + 1)
             seen.extend(c for c in cls_ids if c not in seen)
+            notify(progress, "step", label=f"task {task_id + 1}/{num_tasks}")
 
             for name, encoder in encoders.items():
                 for k in range(task_id + 1):
@@ -1076,7 +1125,7 @@ def _one_shot_scores(head, encoder: EncoderSet, num_classes: int, batch_size: in
 
 def run_server_stage(
     cfg: FaithfulConfig, client_dir: str | Path, *, data: DataBundle | None = None, writer=None,
-    report: ClientStageReport | None = None,
+    report: ClientStageReport | None = None, progress=None,
 ) -> dict[str, Any]:
     """Run the requested readings from saved client artifacts. No client is retrained."""
     started = time.perf_counter()
@@ -1117,15 +1166,17 @@ def run_server_stage(
                 for split in ("test", "val")
             })
         timings["encode_local_s"] = time.perf_counter() - tick
+        notify(progress, "step", label="encoded")
 
         tick = time.perf_counter()
         head = train_one_shot_head(cfg, local_agg, prior, num_classes, derive_seed(client.seed, "oneshot-local"))
         one_shot = {name: _one_shot_scores(head, enc, num_classes, batch) for name, enc in encoders.items()}
         timings["one_shot_local_s"] = time.perf_counter() - tick
+        notify(progress, "step", label="one-shot head")
         tick = time.perf_counter()
         continual = run_continual(
             cfg, local_agg, prior, num_classes, task_splits, encoders,
-            derive_seed(client.seed, "continual-local"), writer=writer, tag="/local",
+            derive_seed(client.seed, "continual-local"), writer=writer, tag="/local", progress=progress,
         )
         timings["continual_local_s"] = time.perf_counter() - tick
         records = {name: _reading_record(one_shot[name], continual[name]) for name in encoders}
@@ -1142,13 +1193,15 @@ def run_server_stage(
         averaged = average_state_backbone(cfg, artifacts)
         refit_agg = refit_in_averaged_space(cfg, data, averaged, artifacts, num_classes)
         timings["refit_c_s"] = time.perf_counter() - tick
+        notify(progress, "step", label="refit (reading C)")
         tick = time.perf_counter()
         encoder = EncoderSet({k: [v] for k, v in encode_eval_splits(averaged, data, cfg).items()})
         head = train_one_shot_head(cfg, refit_agg, prior, num_classes, derive_seed(client.seed, "oneshot-c"))
         one_shot_c = _one_shot_scores(head, encoder, num_classes, batch)
+        notify(progress, "step", label="one-shot head (reading C)")
         continual = run_continual(
             cfg, refit_agg, prior, num_classes, task_splits, {"C": encoder},
-            derive_seed(client.seed, "continual-c"), writer=writer, tag="/C",
+            derive_seed(client.seed, "continual-c"), writer=writer, tag="/C", progress=progress,
         )
         readings["C"] = _reading_record(one_shot_c, continual["C"])
         timings["server_c_s"] = time.perf_counter() - tick
@@ -1201,9 +1254,14 @@ def refit_in_averaged_space(
 # =========================================================
 # Orchestration
 # =========================================================
+def _fast_cuda_requested(runtime: RuntimeConfig) -> bool:
+    return runtime.fast_gpu and torch.device(runtime.device).type == "cuda"
+
+
 @contextmanager
 def _cuda_fast_mode(cfg: FaithfulConfig):
-    if not cfg.runtime.fast_gpu or torch.device(cfg.runtime.device).type != "cuda":
+    """cudnn.benchmark, TF32 and high matmul precision while the block runs, then restored."""
+    if not _fast_cuda_requested(cfg.runtime):
         yield
         return
     benchmark, tf32 = torch.backends.cudnn.benchmark, torch.backends.cudnn.allow_tf32
