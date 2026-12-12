@@ -17,6 +17,7 @@ The importance of the last task is never used, so it is not computed.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import inspect
 import json
@@ -304,11 +305,29 @@ class Checkpoint:
             self.path.unlink(missing_ok=True)
 
 
+class Scalars:
+    """TensorBoard scalars of one job. Every value is also kept in a list that goes into the
+    checkpoint, so a resumed job writes the earlier points again (the writer starts a fresh event
+    file) and continues the step numbers. With no writer nothing is written and nothing else changes."""
+
+    def __init__(self, writer=None, history: list | None = None):
+        self.writer = writer
+        self.history = [list(item) for item in (history or [])]
+        if writer is not None:
+            for tag, step, value in self.history:
+                writer.add_scalar(tag, value, step)
+
+    def add(self, tag: str, value: float, step: int) -> None:
+        self.history.append([tag, int(step), float(value)])
+        if self.writer is not None:
+            self.writer.add_scalar(tag, float(value), int(step))
+
+
 # =========================================================
 # FedAvg
 # =========================================================
 def run_fedavg(cfg: BaselineConfig, data: fa.DataBundle, *, checkpoint: Checkpoint | None = None,
-               progress=None) -> dict[str, Any]:
+               progress=None, writer=None) -> dict[str, Any]:
     """Every client in every round, one fresh optimizer per client and round, one global model
     averaged by client size. Resumes after the last finished round."""
     client, settings, runtime = cfg.client, cfg.settings, cfg.runtime
@@ -320,8 +339,10 @@ def run_fedavg(cfg: BaselineConfig, data: fa.DataBundle, *, checkpoint: Checkpoi
     saved = checkpoint.load() if checkpoint else None
     if saved:
         state, done, losses = saved["state"], int(saved["round"]), list(saved["round_losses"])
+        scalars = Scalars(writer, saved["scalars"])
     else:
         state, done, losses = initial_state(client, data.num_classes), 0, []
+        scalars = Scalars(writer)
     model = build_model(cfg, data.num_classes, state)
     dtype = vcl._amp_dtype(device, runtime.use_amp, runtime.fast_gpu)
     for r in range(done, settings.rounds):
@@ -347,8 +368,9 @@ def run_fedavg(cfg: BaselineConfig, data: fa.DataBundle, *, checkpoint: Checkpoi
                 "round": f"{r + 1}/{settings.rounds}", "client": f"{cid + 1}/{len(parts)}", "loss": f"{loss:.4f}"})
         state = weighted_average(client_states, sizes)
         losses.append(float(np.mean(client_losses)))
+        scalars.add("fedavg/mean_client_loss", losses[-1], r + 1)
         if checkpoint:
-            checkpoint.save({"state": state, "round": r + 1, "round_losses": losses})
+            checkpoint.save({"state": state, "round": r + 1, "round_losses": losses, "scalars": scalars.history})
         fa.notify(progress, "saved", unit=r + 1)
     model.load_state_dict(state)
     test_logits, test_y = predict_logits(model, data.test, cfg)
@@ -399,7 +421,7 @@ def importance(model: nn.Module, images: fa.ImageSet, indices: np.ndarray, kind:
 
 
 def run_cl(cfg: BaselineConfig, data: fa.DataBundle, *, checkpoint: Checkpoint | None = None,
-           progress=None) -> dict[str, Any]:
+           progress=None, writer=None) -> dict[str, Any]:
     """EWC or MAS over class-incremental tasks of pooled images. Task t trains on the real images of
     its own classes only. Resumes after the last finished task."""
     client, settings, runtime = cfg.client, cfg.settings, cfg.runtime
@@ -414,7 +436,9 @@ def run_cl(cfg: BaselineConfig, data: fa.DataBundle, *, checkpoint: Checkpoint |
         omega, anchor = saved["omega"], saved["anchor"]
         rows = {k: saved[k] for k in ("class_il", "task_il", "class_il_val", "task_il_val")}
         losses = list(saved["task_losses"])
+        scalars = Scalars(writer, saved["scalars"])
     else:
+        scalars = Scalars(writer)
         state, done, omega, anchor, losses = initial_state(client, data.num_classes), 0, None, None, []
         rows = {k: np.zeros(shape).tolist() for k in ("class_il", "task_il", "class_il_val", "task_il_val")}
     model = build_model(cfg, data.num_classes, state)
@@ -436,15 +460,23 @@ def run_cl(cfg: BaselineConfig, data: fa.DataBundle, *, checkpoint: Checkpoint |
             scaler = vcl._grad_scaler(dtype)
             loader = fa.make_batches(data.train, indices, client.batch_size, device, shuffle=True)
 
-            def loss_fn(z, y, n=n_seen, importance_sum=omega, start=anchor):
+            penalty_sum = torch.zeros((), device=device)
+
+            def loss_fn(z, y, n=n_seen, importance_sum=omega, start=anchor, acc=penalty_sum):
                 loss = F.cross_entropy(z[:, :n], y)
                 if importance_sum is not None and settings.strength > 0:
-                    loss = loss + penalty_value(params, start, importance_sum, settings.strength, kind)
+                    penalty = penalty_value(params, start, importance_sum, settings.strength, kind)
+                    acc.add_(penalty.detach() * y.numel())  # read once per epoch, with the loss
+                    loss = loss + penalty
                 return loss
 
             for epoch in range(1, settings.epochs_per_task + 1):
+                penalty_sum.zero_()
                 total, count = _train_epoch(model, loader, opt, loss_fn, device, dtype, scaler)
                 loss = vcl._epoch_loss(total, count, f"{kind} task {t + 1} epoch {epoch}")
+                step = t * settings.epochs_per_task + epoch
+                scalars.add(f"{kind}/total_loss", loss, step)
+                scalars.add(f"{kind}/penalty", float(penalty_sum) / max(1, count), step)
                 fa.notify(progress, "baseline", advance=1, postfix={
                     "task": f"{t + 1}/{tasks}", "epoch": epoch, "loss": f"{loss:.4f}"})
         losses.append(loss if settings.epochs_per_task else float("nan"))
@@ -453,6 +485,9 @@ def run_cl(cfg: BaselineConfig, data: fa.DataBundle, *, checkpoint: Checkpoint |
             unmasked, masked = matrix_rows(logits, labels, task_splits, t)
             rows[f"class_il{split}"][t][: t + 1] = unmasked
             rows[f"task_il{split}"][t][: t + 1] = masked
+            part = "val" if split else "test"
+            scalars.add(f"{kind}/avg_acc_unmasked/{part}", float(np.mean(unmasked)), t + 1)
+            scalars.add(f"{kind}/avg_acc_masked/{part}", float(np.mean(masked)), t + 1)
         if t < tasks - 1:
             fa.notify(progress, "baseline", advance=0, postfix={"task": f"{t + 1}/{tasks}", "phase": "importance"})
             new = importance(model, data.train, indices, kind, n_seen, device)
@@ -461,6 +496,7 @@ def run_cl(cfg: BaselineConfig, data: fa.DataBundle, *, checkpoint: Checkpoint |
         if checkpoint:
             checkpoint.save({
                 "state": snapshot(model), "task": t + 1, "task_losses": losses, **rows,
+                "scalars": scalars.history,
                 "omega": None if omega is None else [o.cpu() for o in omega],
                 "anchor": None if anchor is None else [a.cpu() for a in anchor],
             })
@@ -497,8 +533,9 @@ def _baseline_code_objects() -> tuple[Any, ...]:
     )
 
 
+@functools.cache
 def baseline_code_fingerprint() -> str:
-    """Hash of the source that decides a baseline result."""
+    """Hash of the source that decides a baseline result. Computed once per process."""
     digest = hashlib.sha256(BASELINE_CODE_VERSION.encode())
     for item in _baseline_code_objects():
         digest.update(inspect.getsource(item).encode())
@@ -561,6 +598,21 @@ def read_choice(root: str | Path, *, debug: bool, required: bool) -> dict[str, A
     return choice
 
 
+def grid_edge(strength: float, grid: tuple[float, ...]) -> str | None:
+    """"lowest" or "highest" when the chosen strength is an end of its grid, else None."""
+    if strength == min(grid):
+        return "lowest"
+    return "highest" if strength == max(grid) else None
+
+
+def edge_note(method: str, choice: dict[str, Any]) -> str | None:
+    edge = choice.get(f"{method}_edge")
+    if edge is None:
+        return None
+    return (f"{method.upper()} strength {choice[f'{method}_strength']:g} is the {edge} of its grid, so a better "
+            "value may lie outside it. The grid stays fixed. Read every comparison with this baseline with that limit.")
+
+
 def compute_choice(results: list[dict[str, Any]], seeds: list[int], *, debug: bool) -> dict[str, Any] | None:
     """The pre-registered rule. Strength: highest mean unmasked validation Avg. Acc. over the dev
     seeds, the smaller strength on a tie. FedAvg sampling: balanced is also run on the confirmatory seeds
@@ -586,6 +638,7 @@ def compute_choice(results: list[dict[str, Any]], seeds: list[int], *, debug: bo
     return {
         "schema": CHOICE_SCHEMA, "debug": debug, "seeds": sorted(seeds),
         "ewc_strength": chosen["ewc"], "mas_strength": chosen["mas"],
+        "ewc_edge": grid_edge(chosen["ewc"], EWC_GRID), "mas_edge": grid_edge(chosen["mas"], MAS_GRID),
         "fedavg_balanced_extra": balanced_acc - shuffle_acc > B2_THRESHOLD,
         "fedavg_val_overall": {"shuffle": shuffle_acc, "balanced": balanced_acc},
         "val_unmasked_avg_acc": table,
@@ -601,6 +654,10 @@ def choice_text(choice: dict[str, Any]) -> str:
               f"(mean unmasked validation Avg. Acc. over seeds {choice['seeds']})")]
     for m in ("ewc", "mas"):
         lines.append(f"  {m.upper()} grid: " + ", ".join(f"{k}: {v:.2f}" for k, v in choice["val_unmasked_avg_acc"][m].items()))
+    for m in ("ewc", "mas"):
+        note = edge_note(m, choice)
+        if note:
+            lines.append(f"  Warning: {note}")
     f = choice["fedavg_val_overall"]
     lines.append(f"  FedAvg validation Overall: shuffle {f['shuffle']:.2f}, balanced {f['balanced']:.2f} -> "
                  + ("balanced is also run on seeds 47-51" if choice["fedavg_balanced_extra"]
@@ -761,7 +818,10 @@ def _run_jobs(stage, plan, whole, root, store, debug, runtime, log, progress) ->
                 cfg.settings.rounds * cfg.client.num_clients)
             bars.begin(f"{job.key}", total)
             checkpoint = Checkpoint(store.checkpoint_path(job), cfg, data.data_id, say)
-            record = (run_cl if cl else run_fedavg)(cfg, data, checkpoint=checkpoint, progress=bars)
+            logged = replace(cfg.runtime, tb_logdir=str(store.tb_dir(job))) if runtime.tb_logdir else runtime
+            with vcl.tensorboard_writer(fa.FaithfulConfig(client=cfg.client, runtime=logged).to_vcl()) as writer:
+                record = (run_cl if cl else run_fedavg)(cfg, data, checkpoint=checkpoint, progress=bars,
+                                                        writer=writer)
             record.pop("_state")
             result = {
                 "schema": RESULT_SCHEMA, "stage": stage, "job": job.key, "method": job.method,
@@ -817,7 +877,7 @@ def _fedavg_table(results: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _cl_table(results: list[dict[str, Any]]) -> str:
+def _cl_table(results: list[dict[str, Any]], choice: dict[str, Any] | None = None) -> str:
     header = ("| Method | Strength | Seeds | Overall | Avg. Acc. unmasked | Avg. Acc. masked | Forgetting unmasked "
               "| Forgetting masked | Paper Avg. Acc. | Paper forgetting |")
     lines = [TABLE6_NOTE, "", header, "|" + "---|" * 10]
@@ -833,7 +893,8 @@ def _cl_table(results: list[dict[str, Any]]) -> str:
         lines.append(f"| {method.upper()} | {strength:g} | {len(records)} | " + " | ".join(cells)
                      + f" | {paper['acc'][0]:.2f} +/- {paper['acc'][1]:.2f}"
                        f" | {paper['forgetting'][0]:.2f} +/- {paper['forgetting'][1]:.2f} |")
-    return "\n".join(lines)
+    notes = [n for m in ("ewc", "mas") if choice and (n := edge_note(m, choice))]
+    return "\n".join(lines + ([""] + [f"Limit: {n}" for n in notes] if notes else []))
 
 
 def _dev_table(results: list[dict[str, Any]], root: str | Path) -> str:
@@ -868,7 +929,8 @@ def report_markdown(stage: str, root: str | Path) -> str:
         return f"No results for {stage} yet."
     parts = [f"## Report for {stage}\n"]
     parts.append({"stage4a_dev": lambda: _dev_table(results, root), "stage4a_fedavg": lambda: _fedavg_table(results),
-                  "stage4a_cl": lambda: _cl_table(results)}[stage]())
+                  "stage4a_cl": lambda: _cl_table(results, read_choice(root, debug=any(r["debug"] for r in results),
+                                                                         required=False))}[stage]())
     environments = sorted({json.dumps(r.get("environment"), sort_keys=True) for r in results})
     parts += ["", "Environment: " + "; ".join(environments)]
     return "\n".join(parts)

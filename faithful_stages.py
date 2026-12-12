@@ -80,7 +80,8 @@ STAGES = (
 
 
 BASELINE_STAGES = ("stage4a_dev", "stage4a_fedavg", "stage4a_cl")
-ALL_STAGES = STAGES + BASELINE_STAGES
+SPEED_STAGE = "speedtest"
+ALL_STAGES = STAGES + BASELINE_STAGES + (SPEED_STAGE,)
 
 
 def _baselines():
@@ -90,6 +91,14 @@ def _baselines():
     except ImportError:  # pragma: no cover - flat public checkout
         import faithful_baselines
     return faithful_baselines
+
+
+def _speedtest():
+    try:
+        from . import faithful_speedtest
+    except ImportError:  # pragma: no cover - flat public checkout
+        import faithful_speedtest
+    return faithful_speedtest
 
 
 class StageMismatchError(RuntimeError):
@@ -167,6 +176,8 @@ def stage_plan(stage: str, root: str | Path | None = None, debug: bool = False):
     that stage4a_dev stored under `root` and refuses without them."""
     if stage in BASELINE_STAGES:
         return _baselines().baseline_plan(stage, root, debug=debug)
+    if stage == SPEED_STAGE:
+        return _speedtest().speed_plan()
     if stage not in STAGES:
         raise ValueError(f"Unknown stage {stage!r}. Choose one of {ALL_STAGES}")
     if stage == "smoke":
@@ -229,6 +240,8 @@ def select_plan(plan, selection: Selection | None):
     nothing raises, and the message names the valid values."""
     if selection is None or not selection.active:
         return plan
+    if plan.name == SPEED_STAGE:
+        raise ValueError("speedtest takes no ONLY_DATASETS, ONLY_PARTITIONS or ONLY_SEEDS")
     jobs = plan_jobs(plan)
     for label, values, valid in (
         ("dataset", selection.datasets, sorted({j.dataset for j in jobs})),
@@ -259,11 +272,15 @@ def clean_stage(root: str | Path, stage: str, selection: Selection | None = None
 
 
 def plan_datasets(plan) -> list[str]:
+    if plan.name == SPEED_STAGE:
+        return list(plan.datasets)
     return sorted({j.dataset for j in plan_jobs(plan)})
 
 
 def limit_for_debug(plan):
     """Debug runs use the first seed of every cell, so every kind of job still runs once."""
+    if plan.name == SPEED_STAGE:
+        return plan
     if plan.name in BASELINE_STAGES:
         return _baselines().limit_for_debug(plan)
     first = {}
@@ -407,6 +424,8 @@ def plan_text(stage: str, plan, store: Store, runtime: fa.RuntimeConfig, debug: 
     """What the plan cell prints for any stage. The counts are those of the selection."""
     if selection is not None and selection.active:
         plan = select_plan(plan, selection)
+    if stage == SPEED_STAGE:
+        return _speedtest().plan_text(plan, runtime, debug)
     if stage in BASELINE_STAGES:
         return _baselines().plan_text(plan, _baselines().BaselineStore(store.root, stage), runtime, debug)
     return (f"{stage}: {len(plan.clients)} client jobs, {len(plan.servers)} server jobs\n"
@@ -528,6 +547,9 @@ def run_stage(stage: str, root: str | Path, *, debug: bool = False, runtime: fa.
     if stage in BASELINE_STAGES:
         return _baselines().run_baseline_stage(stage, root, debug=debug, runtime=runtime, clean=clean,
                                                log=log, progress=progress, selection=selection)
+    if stage == SPEED_STAGE:
+        return _speedtest().run_speedtest(root, debug=debug, runtime=runtime, clean=clean, log=log,
+                                          progress=progress, selection=selection)
     plan = select_plan(stage_plan(stage), selection)
     if debug:
         plan = limit_for_debug(plan)
@@ -854,6 +876,8 @@ def cosine_table(root: str | Path) -> str:
 def report_markdown(stage: str, root: str | Path) -> str:
     if stage in BASELINE_STAGES:
         return _baselines().report_markdown(stage, root)
+    if stage == SPEED_STAGE:
+        return _speedtest().report_markdown(root)
     results = load_results(root, stage)
     if not results:
         return f"No results for {stage} yet."
