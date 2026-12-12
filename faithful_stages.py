@@ -79,6 +79,19 @@ STAGES = (
 )
 
 
+BASELINE_STAGES = ("stage4a_dev", "stage4a_fedavg", "stage4a_cl")
+ALL_STAGES = STAGES + BASELINE_STAGES
+
+
+def _baselines():
+    """The baseline module imports this one, so it is loaded on first use."""
+    try:
+        from . import faithful_baselines
+    except ImportError:  # pragma: no cover - flat public checkout
+        import faithful_baselines
+    return faithful_baselines
+
+
 class StageMismatchError(RuntimeError):
     """A stored result belongs to another configuration or code version."""
 
@@ -149,9 +162,13 @@ def _simple(dataset: str, partition: str, seed: int, tasks: tuple[int, ...] = (4
     return client, [ServerJob(client, t) for t in tasks]
 
 
-def stage_plan(stage: str) -> StagePlan:
+def stage_plan(stage: str, root: str | Path | None = None, debug: bool = False):
+    """The jobs of a stage. A baseline stage returns a BaselinePlan; stage4a_cl reads the strengths
+    that stage4a_dev stored under `root` and refuses without them."""
+    if stage in BASELINE_STAGES:
+        return _baselines().baseline_plan(stage, root, debug=debug)
     if stage not in STAGES:
-        raise ValueError(f"Unknown stage {stage!r}. Choose one of {STAGES}")
+        raise ValueError(f"Unknown stage {stage!r}. Choose one of {ALL_STAGES}")
     if stage == "smoke":
         separate = ClientJob("bloodmnist", "a0.3", 42)
         shared = ClientJob("bloodmnist", "a0.3", 42, "shared", (("proxy_start", "shared"),))
@@ -183,8 +200,72 @@ def stage_plan(stage: str) -> StagePlan:
     return _plan(stage, [_simple(d, partition, s, tasks[d]) for d in tasks for s in CONFIRM_SEEDS])
 
 
-def limit_for_debug(plan: StagePlan) -> StagePlan:
+@dataclass(frozen=True)
+class Selection:
+    """Which jobs of a stage this session runs. Empty means all. Two sessions with disjoint
+    selections can work on one stage folder."""
+
+    datasets: tuple[str, ...] = ()
+    partitions: tuple[str, ...] = ()
+    seeds: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "datasets", tuple(self.datasets))
+        object.__setattr__(self, "partitions", tuple(self.partitions))
+        object.__setattr__(self, "seeds", tuple(self.seeds))
+
+    @property
+    def active(self) -> bool:
+        return bool(self.datasets or self.partitions or self.seeds)
+
+
+def plan_jobs(plan) -> tuple:
+    """The jobs that carry a dataset, partition and seed: client jobs or baseline jobs."""
+    return plan.jobs if plan.name in BASELINE_STAGES else plan.clients
+
+
+def select_plan(plan, selection: Selection | None):
+    """Keep the jobs that match the selection. An unknown value or a selection that matches
+    nothing raises, and the message names the valid values."""
+    if selection is None or not selection.active:
+        return plan
+    jobs = plan_jobs(plan)
+    for label, values, valid in (
+        ("dataset", selection.datasets, sorted({j.dataset for j in jobs})),
+        ("partition", selection.partitions, sorted({j.partition for j in jobs})),
+        ("seed", selection.seeds, sorted({j.seed for j in jobs})),
+    ):
+        unknown = [v for v in values if v not in valid]
+        if unknown:
+            raise ValueError(f"Unknown {label} {unknown} for {plan.name}. Valid values: {valid}")
+    kept = tuple(j for j in jobs if (not selection.datasets or j.dataset in selection.datasets)
+                 and (not selection.partitions or j.partition in selection.partitions)
+                 and (not selection.seeds or j.seed in selection.seeds))
+    if not kept:
+        raise ValueError(f"The selection matches no job of {plan.name}: datasets {list(selection.datasets)}, "
+                         f"partitions {list(selection.partitions)}, seeds {list(selection.seeds)}")
+    if plan.name in BASELINE_STAGES:
+        return replace(plan, jobs=kept)
+    keep = set(kept)
+    return StagePlan(plan.name, kept, tuple(j for j in plan.servers if j.client in keep))
+
+
+def clean_stage(root: str | Path, stage: str, selection: Selection | None = None) -> None:
+    """Delete one stage folder. Refused with a selection: it would delete another session's work."""
+    if selection is not None and selection.active:
+        raise ValueError("CLEAN_STAGE cannot be combined with ONLY_DATASETS, ONLY_PARTITIONS or ONLY_SEEDS: "
+                         "it deletes the whole stage folder, including the work of other sessions.")
+    Store(root, stage).clean()
+
+
+def plan_datasets(plan) -> list[str]:
+    return sorted({j.dataset for j in plan_jobs(plan)})
+
+
+def limit_for_debug(plan):
     """Debug runs use the first seed of every cell, so every kind of job still runs once."""
+    if plan.name in BASELINE_STAGES:
+        return _baselines().limit_for_debug(plan)
     first = {}
     for job in plan.clients:
         first.setdefault((job.dataset, job.partition, job.variant), job.seed)
@@ -321,6 +402,17 @@ class Remaining:
         return "\n".join(lines)
 
 
+def plan_text(stage: str, plan, store: Store, runtime: fa.RuntimeConfig, debug: bool,
+              selection: Selection | None = None) -> str:
+    """What the plan cell prints for any stage. The counts are those of the selection."""
+    if selection is not None and selection.active:
+        plan = select_plan(plan, selection)
+    if stage in BASELINE_STAGES:
+        return _baselines().plan_text(plan, _baselines().BaselineStore(store.root, stage), runtime, debug)
+    return (f"{stage}: {len(plan.clients)} client jobs, {len(plan.servers)} server jobs\n"
+            + remaining_work(plan, store, runtime, debug=debug).describe())
+
+
 def remaining_work(plan: StagePlan, store: Store, runtime: fa.RuntimeConfig, *, debug: bool,
                    speed: float = IMAGES_PER_SECOND, server_seconds: float = SERVER_SECONDS_ESTIMATE
                    ) -> Remaining:
@@ -408,6 +500,9 @@ class Progress:
         elif event == "step":
             bar.set_postfix(step=fields["label"], refresh=False)
             bar.update(1)
+        elif event == "baseline":
+            bar.set_postfix(**fields["postfix"])
+            bar.update(fields["advance"])
 
 
 # =========================================================
@@ -422,11 +517,18 @@ class StageRun:
 
 
 def run_stage(stage: str, root: str | Path, *, debug: bool = False, runtime: fa.RuntimeConfig | None = None,
-              clean: bool = False, log=print, progress: bool = True) -> StageRun:
+              clean: bool = False, log=print, progress: bool = True,
+              selection: Selection | None = None) -> StageRun:
     """Run what is missing. Finished clients and finished results are skipped. Results made
     by older server code are rerun from the saved clients. GPU speed settings are on for the
-    whole run. `progress` draws the stage and job bars; one line is logged per finished job."""
-    plan = stage_plan(stage)
+    whole run. `progress` draws the stage and job bars; one line is logged per finished job.
+    `selection` limits the run to some datasets, partitions or seeds of the stage."""
+    if clean and selection is not None and selection.active:
+        clean_stage(root, stage, selection)  # raises
+    if stage in BASELINE_STAGES:
+        return _baselines().run_baseline_stage(stage, root, debug=debug, runtime=runtime, clean=clean,
+                                               log=log, progress=progress, selection=selection)
+    plan = select_plan(stage_plan(stage), selection)
     if debug:
         plan = limit_for_debug(plan)
     runtime = runtime or runtime_config(debug=debug)
@@ -492,7 +594,8 @@ def _run_stage(stage: str, plan: StagePlan, root: str | Path, debug: bool, runti
                                                  report=report, progress=bars)
                 result.update({"stage": stage, "job": server.key, "client_variant": client.variant,
                                "partition": client.partition, "server_name": server.name,
-                               "num_tasks": server.num_tasks, "debug": debug})
+                               "num_tasks": server.num_tasks, "debug": debug,
+                               "environment": fa.environment_info()})
                 store.result_path(server).parent.mkdir(parents=True, exist_ok=True)
                 fa._atomic_write_json(result, store.result_path(server))
                 results[server.key] = result
@@ -749,6 +852,8 @@ def cosine_table(root: str | Path) -> str:
 
 
 def report_markdown(stage: str, root: str | Path) -> str:
+    if stage in BASELINE_STAGES:
+        return _baselines().report_markdown(stage, root)
     results = load_results(root, stage)
     if not results:
         return f"No results for {stage} yet."
@@ -819,6 +924,74 @@ def prepare_environment(checkout: Path) -> dict[str, Any]:
                        env={**os.environ, "PIP_CONSTRAINT": str(constraints)})
     subprocess.run([*probe, json.dumps(before), str(checkout)], cwd=checkout, check=True)
     return before
+
+
+def _md5(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.md5(usedforsecurity=False)
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _medmnist_md5(dataset: str) -> str:
+    from medmnist import INFO
+
+    return INFO[dataset]["MD5"]
+
+
+def _medmnist_download(dataset: str, folder: Path) -> None:
+    from medmnist import INFO
+    from torchvision.datasets.utils import download_url
+
+    download_url(url=INFO[dataset]["url"], root=str(folder), filename=f"{dataset}.npz", md5=INFO[dataset]["MD5"])
+
+
+def prepare_data_files(datasets: list[str], local_root: str | Path, shared_root: str | Path | None, log=print,
+                       *, md5_of=_medmnist_md5, download=_medmnist_download) -> None:
+    """Give this session its own copy of every dataset file under `local_root`.
+
+    The shared folder (on Drive) is read, never trusted: a file is copied from it only if its MD5 matches.
+    Otherwise the file is downloaded locally and then published to the shared folder under a temporary
+    name and a rename, so a session never sees a half-written file. A failed publish is a warning."""
+    local, shared = Path(local_root), None if shared_root is None else Path(shared_root)
+    local.mkdir(parents=True, exist_ok=True)
+    for dataset in datasets:
+        name, want = f"{dataset}.npz", md5_of(dataset)
+        target = local / name
+        if target.is_file() and _md5(target) == want:
+            continue
+        copied = False
+        if shared is not None and (shared / name).is_file():
+            try:
+                if _md5(shared / name) == want:
+                    tmp = local / f"{name}.{os.getpid()}.tmp"
+                    shutil.copyfile(shared / name, tmp)
+                    os.replace(tmp, target)
+                    copied = True
+                    log(f"{name}: copied from the shared folder")
+                else:
+                    log(f"{name}: the shared copy does not match its MD5 and is not used")
+            except OSError as error:
+                log(f"Warning: could not read {name} from the shared folder: {error}")
+        if copied:
+            continue
+        target.unlink(missing_ok=True)
+        download(dataset, local)
+        if _md5(target) != want:
+            raise RuntimeError(f"{target} does not match the MD5 of {dataset}")
+        log(f"{name}: downloaded")
+        if shared is not None:
+            tmp = shared / f"{name}.{os.getpid()}.tmp"
+            try:
+                shared.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(target, tmp)
+                os.replace(tmp, shared / name)
+            except OSError as error:
+                tmp.unlink(missing_ok=True)
+                log(f"Warning: could not save {name} to the shared folder: {error}")
 
 
 def mount_drive(content: Path = Path("/content")) -> Path:

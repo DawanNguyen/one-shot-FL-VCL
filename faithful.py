@@ -471,23 +471,45 @@ def server_fingerprint(server: ServerConfig) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
 
 
-def code_version() -> dict[str, Any]:
-    root = Path(__file__).resolve().parents[2]
+def git_info(source: Path | None = None) -> dict[str, Any]:
+    """Commit and dirty flag of the repository that holds `source` (default: this file).
+
+    Git runs in the file's own folder, so a flat checkout (modules at the repository root)
+    and the src layout both work. The file must be tracked by the repository that git finds,
+    so an unrelated repository further up never gives a commit. Untracked files do not make
+    a checkout dirty; edits to tracked files do. Any failure gives None values."""
+    here = Path(source or __file__).resolve()
 
     def git(*args: str) -> str | None:
         try:
             done = subprocess.run(
-                ["git", *args], cwd=root, capture_output=True, text=True, timeout=20, check=True,
+                ["git", "--no-optional-locks", *args], cwd=here.parent, capture_output=True,
+                text=True, timeout=20, check=True,
             )
         except (OSError, subprocess.SubprocessError):
             return None
         return done.stdout.strip()
 
-    status = git("status", "--porcelain")
+    if git("ls-files", "--error-unmatch", here.name) is None:
+        return {"git_sha": None, "git_dirty": None}
+    status = git("status", "--porcelain", "--untracked-files=no")
+    return {"git_sha": git("rev-parse", "HEAD"), "git_dirty": None if status is None else bool(status)}
+
+
+def environment_info() -> dict[str, Any]:
+    """GPU name, torch and CUDA versions of the machine that made a result."""
+    cuda = torch.cuda.is_available()
+    return {
+        "gpu": torch.cuda.get_device_name(0) if cuda else None,
+        "torch": str(torch.__version__),
+        "cuda": torch.version.cuda,
+    }
+
+
+def code_version() -> dict[str, Any]:
     return {
         "faithful_version": FAITHFUL_VERSION,
-        "git_sha": git("rev-parse", "HEAD"),
-        "git_dirty": None if status is None else bool(status),
+        **git_info(),
         "client_code_fingerprint": client_code_fingerprint(),
         "server_code_fingerprint": server_code_fingerprint(),
         "faithful_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16],
