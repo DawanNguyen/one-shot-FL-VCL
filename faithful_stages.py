@@ -36,6 +36,8 @@ DRIVE_FOLDER = "research-codebase/vcl_fpft_faithful"
 
 DEV_SEEDS = (42, 43)
 CONFIRM_SEEDS = (47, 48, 49, 50, 51)
+EXTRA_SEEDS = (52, 53, 54, 55, 56)
+DECISION_READINGS = ("A", "B_local", "C")
 SMOKE_REFERENCE = (87.57, 3.0)  # Step 1a mean Overall and its 95% prediction half-width
 IMAGES_PER_SECOND = 800.0  # Step 1a speed on L4, from the plan
 SERVER_SECONDS_ESTIMATE = 300.0  # not timed yet; replaced by the measured value once known
@@ -73,10 +75,9 @@ TABLE6 = {
     "tissuemnist": {"acc": (60.21, 0.27), "forgetting": (0.09, 0.13)},
 }
 
-STAGES = (
-    "smoke", "stage1_main", "stage1_shared", "stage1_sensitivity", "stage2a",
-    "stage2b_iid", "stage2b_a03", "stage2b_a06",
-)
+EXTRA_SEED_STAGES = ("stage1_main", "stage1_shared", "stage2a", "stage2b_iid", "stage2b_a03", "stage2b_a06")
+SENSITIVITY_CONFIRM = "stage1_sensitivity_confirm"
+STAGES = ("smoke", "stage1_sensitivity", SENSITIVITY_CONFIRM, *EXTRA_SEED_STAGES)
 
 
 BASELINE_STAGES = ("stage4a_dev", "stage4a_fedavg", "stage4a_cl")
@@ -139,6 +140,7 @@ class StagePlan:
     name: str
     clients: tuple[ClientJob, ...]
     servers: tuple[ServerJob, ...]
+    notes: tuple[str, ...] = ()
 
 
 SENSITIVITY_CLIENT = {
@@ -202,6 +204,11 @@ def stage_plan(stage: str, root: str | Path | None = None, debug: bool = False):
             for name, overrides in SENSITIVITY_CLIENT.items():
                 items.append(_simple("bloodmnist", "a0.3", seed, variant=name, overrides=overrides))
         return _plan(stage, items)
+    if stage == SENSITIVITY_CONFIRM:
+        if root is None:
+            raise ValueError(f"{stage} needs a results root to read stage1_sensitivity")
+        template = _reseed(stage_plan("stage1_sensitivity"), stage, CONFIRM_SEEDS)
+        return _sensitivity_confirmation(template, root, debug)
     if stage == "stage2a":
         cells = [("dermamnist", p) for p in PARTITIONS] + [("organamnist", "iid")]
         return _plan(stage, [_simple(d, p, s) for d, p in cells for s in CONFIRM_SEEDS])
@@ -260,14 +267,45 @@ def select_plan(plan, selection: Selection | None):
     if plan.name in BASELINE_STAGES:
         return replace(plan, jobs=kept)
     keep = set(kept)
-    return StagePlan(plan.name, kept, tuple(j for j in plan.servers if j.client in keep))
+    return replace(plan, clients=kept, servers=tuple(j for j in plan.servers if j.client in keep))
 
 
-def clean_stage(root: str | Path, stage: str, selection: Selection | None = None) -> None:
+def _reseed(plan: StagePlan, name: str, seeds: tuple[int, ...]) -> StagePlan:
+    servers = tuple(_with_seed(job, seed) for job in plan.servers if job.client.seed == plan.clients[0].seed
+                    for seed in seeds)
+    return StagePlan(name, tuple(dict.fromkeys(job.client for job in servers)), servers)
+
+
+def _with_servers(plan: StagePlan, servers: tuple[ServerJob, ...]) -> StagePlan:
+    clients = {job.client for job in servers}
+    return replace(plan, clients=tuple(c for c in plan.clients if c in clients), servers=servers)
+
+
+def execution_plan(stage: str, root: str | Path, *, debug: bool = False, extra_seeds: bool = False,
+                   selection: Selection | None = None):
+    """Decide from full stored grids first, then apply this session's job filters."""
+    if extra_seeds or stage == SENSITIVITY_CONFIRM:
+        if extra_seeds:
+            if stage not in EXTRA_SEED_STAGES:
+                raise ValueError(f"EXTRA_SEEDS applies to {EXTRA_SEED_STAGES}")
+            template = _reseed(stage_plan(stage), stage, EXTRA_SEEDS)
+            plan = _extra_seed_plan(template, root, debug)
+        else:
+            template = _reseed(stage_plan("stage1_sensitivity"), stage, CONFIRM_SEEDS)
+            plan = _sensitivity_confirmation(template, root, debug)
+        selected = set(select_plan(template, selection).clients)
+        return _with_servers(plan, tuple(s for s in plan.servers if s.client in selected))
+    plan = select_plan(stage_plan(stage, root, debug), selection)
+    return limit_for_debug(plan) if debug else plan
+
+
+def clean_stage(root: str | Path, stage: str, selection: Selection | None = None, *, extra_seeds: bool = False) -> None:
     """Delete one stage folder. Refused with a selection: it would delete another session's work."""
     if selection is not None and selection.active:
         raise ValueError("CLEAN_STAGE cannot be combined with ONLY_DATASETS, ONLY_PARTITIONS or ONLY_SEEDS: "
                          "it deletes the whole stage folder, including the work of other sessions.")
+    if extra_seeds:
+        raise ValueError("CLEAN_STAGE with EXTRA_SEEDS would delete the five-seed results needed for eligibility.")
     Store(root, stage).clean()
 
 
@@ -367,7 +405,8 @@ def client_seconds(dataset: str, epochs: int = 50, speed: float = IMAGES_PER_SEC
     return DATASETS[dataset][0] * epochs / speed
 
 
-def result_state(path: Path, cfg: fa.FaithfulConfig) -> tuple[str, dict[str, Any] | None]:
+def result_state(path: Path, cfg: fa.FaithfulConfig, *, fingerprints: tuple[str, str] | None = None
+                 ) -> tuple[str, dict[str, Any] | None]:
     """("missing" | "current" | "stale_server_code", stored result).
 
     A result made under another configuration or other client code raises, because its
@@ -380,16 +419,17 @@ def result_state(path: Path, cfg: fa.FaithfulConfig) -> tuple[str, dict[str, Any
         stored = json.loads(path.read_text(encoding="utf-8"))
     except ValueError:
         return "missing", None  # a partial file: run again
+    client_fp, server_fp = fingerprints or (fa.client_code_fingerprint(), fa.server_code_fingerprint())
     expected = cfg.to_dict()
     same = (stored.get("config", {}).get("client") == expected["client"]
             and stored.get("config", {}).get("server") == expected["server"]
-            and stored.get("code", {}).get("client_code_fingerprint") == fa.client_code_fingerprint())
+            and stored.get("code", {}).get("client_code_fingerprint") == client_fp)
     if not same:
         raise StageMismatchError(
             f"{path} was produced with another configuration or client code. "
             "Use a new Drive folder or set CLEAN_STAGE to delete this stage and rerun."
         )
-    if stored.get("code", {}).get("server_code_fingerprint") != fa.server_code_fingerprint():
+    if stored.get("code", {}).get("server_code_fingerprint") != server_fp:
         return "stale_server_code", stored
     return "current", stored
 
@@ -399,6 +439,97 @@ def check_result(path: Path, cfg: fa.FaithfulConfig) -> dict[str, Any] | None:
     made by older server code). A different configuration or client code raises."""
     state, stored = result_state(path, cfg)
     return stored if state == "current" else None
+
+
+def _current_rows(store: Store, jobs: tuple[ServerJob, ...], debug: bool
+                  ) -> tuple[list[dict[str, Any]], list[str]]:
+    rows, unavailable = [], []
+    fingerprints = fa.client_code_fingerprint(), fa.server_code_fingerprint()
+    for job in jobs:
+        cfg = job_config(job.client, job, fa.RuntimeConfig(), debug=debug)
+        try:
+            state, result = result_state(store.result_path(job), cfg, fingerprints=fingerprints)
+        except StageMismatchError:
+            state, result = "different config or client code", None
+        if state == "current" and result is not None:
+            if all(reading in result.get("readings", {}) for reading in job.readings):
+                rows.append(result)
+                continue
+            state = "incomplete readings"
+        unavailable.append(f"{job.key} ({state})")
+    return rows, unavailable
+
+
+def _with_seed(job: ServerJob, seed: int) -> ServerJob:
+    return replace(job, client=replace(job.client, seed=seed))
+
+
+def _table1_overall(job: ServerJob) -> float | None:
+    paper = TABLE1.get((job.client.dataset, job.client.partition))
+    return paper[1] if paper is not None and paper[0] == job.num_tasks else None
+
+
+def _overall_comparison(rows: list[dict[str, Any]], reading: str, paper: float) -> fa.Comparison:
+    return fa.compare_to_paper([r["readings"][reading]["overall_test_acc"] for r in rows], paper)
+
+
+def _extra_seed_plan(template: StagePlan, root: str | Path, debug: bool) -> StagePlan:
+    store = Store(root, template.name)
+    eligible, notes = set(), []
+    for job in template.servers:
+        if job.client.seed != EXTRA_SEEDS[0]:
+            continue
+        paper = _table1_overall(job)
+        cell = f"{job.client.dataset} {job.client.partition} {job.client.variant}, {job.num_tasks} tasks"
+        if paper is None:
+            notes.append(f"Ineligible: {cell}: no Table 1 Overall value")
+            continue
+        rows, unavailable = _current_rows(store, tuple(_with_seed(job, seed) for seed in CONFIRM_SEEDS), debug)
+        if unavailable:
+            notes.append(f"Ineligible: {cell}: needs five current results; " + ", ".join(unavailable))
+            continue
+        readings = [r for r in DECISION_READINGS if _overall_comparison(rows, r, paper).label == fa.INCONCLUSIVE]
+        if readings:
+            notes.append(f"Eligible: {cell}: inconclusive Overall in {', '.join(readings)}")
+            eligible.update(_with_seed(job, seed) for seed in EXTRA_SEEDS)
+        else:
+            notes.append(f"Ineligible: {cell}: Overall decided in A, B_local and C")
+    plan = _with_servers(template, tuple(job for job in template.servers if job in eligible))
+    return replace(plan, notes=tuple(notes))
+
+
+def _alternative(job: ServerJob) -> str:
+    return job.name if job.client.variant == "default" else job.client.variant
+
+
+def _sensitivity_confirmation(template: StagePlan, root: str | Path, debug: bool) -> StagePlan:
+    grid = stage_plan("stage1_sensitivity")
+    rows, unavailable = _current_rows(Store(root, grid.name), grid.servers, debug)
+    if unavailable:
+        raise RuntimeError("Confirmation requires the full current stage1_sensitivity validation grid. "
+                           "Unavailable: " + ", ".join(unavailable))
+    scores: dict[str, list[dict[str, Any]]] = {}
+    for job, row in zip(grid.servers, rows, strict=True):
+        scores.setdefault(_alternative(job), []).append(row)
+    default = scores.pop("default")
+    winners, notes = set(), []
+    for name, runs in sorted(scores.items()):
+        gains = {r: mean(alt["readings"][r]["overall_val_acc"] - base["readings"][r]["overall_val_acc"]
+                         for alt, base in zip(runs, default, strict=True)) for r in DECISION_READINGS}
+        if any(gain > 2.0 for gain in gains.values()):
+            winners.add(name)
+        status = "Selected" if name in winners else "Not selected"
+        notes.append(f"{status}: {name}: " + ", ".join(f"{r} {gain:+.2f}" for r, gain in gains.items()))
+    if not winners:
+        notes.append("No sensitivity alternative gained more than 2.0 validation Overall points.")
+    plan = _with_servers(template, tuple(job for job in template.servers if _alternative(job) in winners))
+    return replace(plan, notes=(f"Validation Overall gains on seeds {list(DEV_SEEDS)} (points)", *notes))
+
+
+def _client_store(plan: StagePlan, store: Store, client: ClientJob) -> Store:
+    if plan.name == SENSITIVITY_CONFIRM and client.variant == "default":
+        return Store(store.root, "stage1_main")
+    return store
 
 
 @dataclass
@@ -436,16 +567,23 @@ def remaining_work(plan: StagePlan, store: Store, runtime: fa.RuntimeConfig, *, 
                    speed: float = IMAGES_PER_SECOND, server_seconds: float = SERVER_SECONDS_ESTIMATE
                    ) -> Remaining:
     """Reads only the result files and artifact file names, so a finished stage costs nothing."""
-    todo_servers, todo_clients, notes = [], [], []
+    todo_servers, todo_clients, notes = [], [], list(plan.notes)
     seconds, drive, total = 0.0, 0, 0
     by_client: dict[ClientJob, list[ServerJob]] = {}
     for server in plan.servers:
         by_client.setdefault(server.client, []).append(server)
     for client in plan.clients:
-        size = artifact_bytes(client.dataset)
-        total += 5 * size["client"] + size["initial"]
         pending = [s for s in by_client.get(client, []) if check_result(
             store.result_path(s), job_config(client, s, runtime, debug=debug)) is None]
+        source = _client_store(plan, store, client)
+        if source is not store:
+            todo_servers.extend(pending)
+            seconds += server_seconds * len(pending)
+            if pending and clients_finished(source, client) < 5:
+                notes.append(f"Missing finished stage1_main clients for {client.key}")
+            continue
+        size = artifact_bytes(client.dataset)
+        total += 5 * size["client"] + size["initial"]
         if not pending:
             continue
         todo_clients.append(client)
@@ -456,7 +594,7 @@ def remaining_work(plan: StagePlan, store: Store, runtime: fa.RuntimeConfig, *, 
             seconds += (5 - done) / 5 * client_seconds(client.dataset, epochs, speed)
             drive += (5 - done) * size["client"] + (size["initial"] if done == 0 else 0)
         seconds += server_seconds * len(pending)
-    for dataset in sorted({c.dataset for c in plan.clients}):
+    for dataset in sorted({c.dataset for c in plan.clients if _client_store(plan, store, c) is store}):
         size = artifact_bytes(dataset)
         notes.append(f"One client artifact for {dataset}: {size['client'] / 2**20:.0f} MiB "
                      f"(5 per seed plus one initial state of {size['initial'] / 2**20:.0f} MiB)")
@@ -537,22 +675,22 @@ class StageRun:
 
 def run_stage(stage: str, root: str | Path, *, debug: bool = False, runtime: fa.RuntimeConfig | None = None,
               clean: bool = False, log=print, progress: bool = True,
-              selection: Selection | None = None) -> StageRun:
+              selection: Selection | None = None, extra_seeds: bool = False) -> StageRun:
     """Run what is missing. Finished clients and finished results are skipped. Results made
     by older server code are rerun from the saved clients. GPU speed settings are on for the
     whole run. `progress` draws the stage and job bars; one line is logged per finished job.
     `selection` limits the run to some datasets, partitions or seeds of the stage."""
-    if clean and selection is not None and selection.active:
-        clean_stage(root, stage, selection)  # raises
+    if clean and (extra_seeds or (selection is not None and selection.active)):
+        clean_stage(root, stage, selection, extra_seeds=extra_seeds)  # raises
+    if extra_seeds and stage not in EXTRA_SEED_STAGES:
+        raise ValueError(f"EXTRA_SEEDS applies to {EXTRA_SEED_STAGES}")
     if stage in BASELINE_STAGES:
         return _baselines().run_baseline_stage(stage, root, debug=debug, runtime=runtime, clean=clean,
                                                log=log, progress=progress, selection=selection)
     if stage == SPEED_STAGE:
         return _speedtest().run_speedtest(root, debug=debug, runtime=runtime, clean=clean, log=log,
                                           progress=progress, selection=selection)
-    plan = select_plan(stage_plan(stage), selection)
-    if debug:
-        plan = limit_for_debug(plan)
+    plan = execution_plan(stage, root, debug=debug, extra_seeds=extra_seeds, selection=selection)
     runtime = runtime or runtime_config(debug=debug)
     with fa._cuda_fast_mode(fa.FaithfulConfig(runtime=runtime)):
         return _run_stage(stage, plan, root, debug, runtime, clean, log, progress)
@@ -599,20 +737,25 @@ def _run_stage(stage: str, plan: StagePlan, root: str | Path, debug: bool, runti
             def tb_runtime(name: str) -> fa.RuntimeConfig:
                 return replace(runtime, tb_logdir=str(store.tb_dir(name))) if runtime.tb_logdir else runtime
 
-            client_cfg = replace(base, runtime=tb_runtime(client.key))
-            bars.begin(f"{client.key} clients", 5 * client_cfg.client.epochs)
-            with vcl.tensorboard_writer(client_cfg.to_vcl()) as writer:
-                report = fa.run_client_stage(client_cfg, store.client_dir(client), data=data, writer=writer,
-                                             progress=bars)
-            bars.job_done()
-            say(f"{client.key}: clients trained {report.trained} reused {report.reused}")
+            source = _client_store(plan, store, client)
+            client_dir = source.client_dir(client)
+            if source is store:
+                client_cfg = replace(base, runtime=tb_runtime(client.key))
+                bars.begin(f"{client.key} clients", 5 * client_cfg.client.epochs)
+                with vcl.tensorboard_writer(client_cfg.to_vcl()) as writer:
+                    report = fa.run_client_stage(client_cfg, client_dir, data=data, writer=writer, progress=bars)
+                bars.job_done()
+                say(f"{client.key}: clients trained {report.trained} reused {report.reused}")
+            else:
+                report = fa.load_client_stage(base, client_dir, data)
+                say(f"{client.key}: reused finished {source.stage} clients")
             for server in pending:
                 cfg = configs[server.key]
                 cfg = replace(cfg, runtime=tb_runtime(server.key))
                 tick = time.perf_counter()
                 bars.begin(f"{server.key} server", fa.server_progress_steps(cfg.server))
                 with vcl.tensorboard_writer(cfg.to_vcl()) as writer:
-                    result = fa.run_server_stage(cfg, store.client_dir(client), data=data, writer=writer,
+                    result = fa.run_server_stage(cfg, client_dir, data=data, writer=writer,
                                                  report=report, progress=bars)
                 result.update({"stage": stage, "job": server.key, "client_variant": client.variant,
                                "partition": client.partition, "server_name": server.name,
@@ -631,7 +774,13 @@ def _run_stage(stage: str, plan: StagePlan, root: str | Path, debug: bool, runti
 
 def load_results(root: str | Path, stage: str) -> list[dict[str, Any]]:
     folder = Path(root) / stage / "results"
-    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(folder.glob("*.json"))]
+    results = []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            results.append(json.loads(path.read_text(encoding="utf-8")))
+        except ValueError:
+            continue  # a partial file has no reportable results
+    return results
 
 
 # =========================================================
@@ -801,6 +950,78 @@ def main_tables(results: list[dict[str, Any]]) -> str:
     return "\n".join(out)
 
 
+def _extra_seed_report(store: Store, results: list[dict[str, Any]], debug: bool) -> str:
+    template = _reseed(stage_plan(store.stage), store.stage, EXTRA_SEEDS)
+    groups = group_results(results)
+    blocks = []
+    for job in template.servers:
+        if job.client.seed != EXTRA_SEEDS[0]:
+            continue
+        client = job.client
+        paper = _table1_overall(job)
+        if paper is None:
+            continue
+        extras = tuple(_with_seed(job, s) for s in EXTRA_SEEDS)
+        started = any(store.result_path(s).is_file() for s in extras)
+        has_clients = any(store.client_dir(s.client).is_dir() for s in extras)
+        if not (started or has_clients):
+            continue
+        base, base_unavailable = _current_rows(store, tuple(_with_seed(job, s) for s in CONFIRM_SEEDS), debug)
+        if not started and (base_unavailable or not any(
+                _overall_comparison(base, r, paper).label == fa.INCONCLUSIVE for r in DECISION_READINGS)):
+            continue
+        added, extra_unavailable = _current_rows(store, extras, debug)
+        groups.pop((client.dataset, client.partition, client.variant, job.num_tasks, job.name), None)
+        blocks.append(f"### Extra seeds for {client.dataset} | {client.partition} | {client.variant} | {job.num_tasks} tasks\n")
+        if not base_unavailable:
+            blocks.extend(["**Five-seed results (47–51)**\n", main_tables(base)])
+        if base_unavailable or extra_unavailable:
+            blocks.append(f"Incomplete extra-seed comparison ({len(base)}/5 original and {len(added)}/5 extra "
+                          "results current). Waiting for " + ", ".join(base_unavailable + extra_unavailable) + ".\n")
+            continue
+        combined = base + added
+        blocks.extend(["**Ten-seed results (47–56)**\n", main_tables(combined), "**Final Overall labels**\n",
+                       "| Reading | Final label | Seeds used |", "|---|---|---|"])
+        for reading in job.readings:
+            first = _overall_comparison(base, reading, paper).label
+            if first == fa.INCONCLUSIVE:
+                blocks.append(f"| {reading} | {_overall_comparison(combined, reading, paper).label} | 47–56 |")
+            else:
+                blocks.append(f"| {reading} | {first} | 47–51 |")
+        blocks.append("")
+    if not blocks:
+        return main_tables(results)
+    return "\n".join([main_tables([r for rows in groups.values() for r in rows]), *blocks])
+
+
+def _sensitivity_confirmation_report(store: Store, debug: bool) -> str:
+    plan = _reseed(stage_plan("stage1_sensitivity"), store.stage, CONFIRM_SEEDS)
+    by_alt: dict[str, list[ServerJob]] = {}
+    for job in plan.servers:
+        by_alt.setdefault(_alternative(job), []).append(job)
+    defaults, _ = _current_rows(Store(store.root, "stage1_main"), tuple(by_alt.pop("default")), debug)
+    default = {row["seed"]: row for row in defaults}
+    lines = ["Test Overall on matching seeds (mean +/- SD).\n",
+             "| Alternative | Seeds | Reading | Stage 1 default | Alternative | Gain (points) |",
+             "|---|---|---|---|---|---|"]
+    notes = []
+    for name, jobs in sorted(by_alt.items()):
+        if not any(store.result_path(job).is_file() for job in jobs):
+            continue
+        rows, _ = _current_rows(store, tuple(jobs), debug)
+        paired = [row for row in rows if row["seed"] in default]
+        seeds = [row["seed"] for row in paired]
+        for reading in fa.READINGS:
+            if paired:
+                base = [_metric(default[seed]["readings"][reading], "overall") for seed in seeds]
+                alt = [_metric(row["readings"][reading], "overall") for row in paired]
+                lines.append(f"| {name} | {seeds} | {reading} | {_ms(base)} | {_ms(alt)} | {mean(alt) - mean(base):+.2f} |")
+        if len(paired) < len(CONFIRM_SEEDS):
+            missing = sorted(set(CONFIRM_SEEDS) - set(seeds))
+            notes.append(f"{name}: awaiting current alternative and default results on matching seeds {missing}.")
+    return "\n".join([*lines, "", *notes])
+
+
 def table6_block(dataset: str, rows: list[dict[str, Any]]) -> str:
     paper = TABLE6[dataset]
     header = (f"Table 6 ({dataset}, IID, 4 tasks): paper accuracy {paper['acc'][0]} +/- {paper['acc'][1]}, "
@@ -849,7 +1070,7 @@ def sensitivity_table(results: list[dict[str, Any]]) -> str:
             alt = mean(runs[s]["readings"][reading]["overall_val_acc"] for s in seeds)
             base = mean(default[s]["readings"][reading]["overall_val_acc"] for s in seeds)
             cells += [f"{alt:.2f}", f"{alt - base:+.2f}"]
-            if name != "default" and alt - base > 2.0:
+            if name != "default" and reading in DECISION_READINGS and alt - base > 2.0:
                 flags.append(reading)
         lines.append(f"| {name} | " + " | ".join(cells) + f" | {'ABOVE: ' + ', '.join(flags) if flags else ''} |")
     return "\n".join(lines)
@@ -859,7 +1080,10 @@ def cosine_table(root: str | Path) -> str:
     """Mean pairwise cosine between client class means, separate start beside shared start."""
     found: dict[tuple, dict[str, list[float]]] = {}
     for path in sorted(Path(root).glob("*/results/*.json")):
-        r = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            r = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
         if r["client_variant"] not in ("default", "shared") or r["server_name"] != "default":
             continue
         value = r.get("mean_pairwise_mu_cosine")
@@ -873,7 +1097,7 @@ def cosine_table(root: str | Path) -> str:
     return "\n".join(lines)
 
 
-def report_markdown(stage: str, root: str | Path) -> str:
+def report_markdown(stage: str, root: str | Path, *, debug: bool = False) -> str:
     if stage in BASELINE_STAGES:
         return _baselines().report_markdown(stage, root)
     if stage == SPEED_STAGE:
@@ -886,6 +1110,10 @@ def report_markdown(stage: str, root: str | Path) -> str:
         parts += [smoke_verdict(results)[1], ""]
     if stage == "stage1_sensitivity":
         parts += [sensitivity_table(results), ""]
+    elif stage == SENSITIVITY_CONFIRM:
+        parts += [_sensitivity_confirmation_report(Store(root, stage), debug)]
+    elif stage in EXTRA_SEED_STAGES:
+        parts += [_extra_seed_report(Store(root, stage), results, debug)]
     else:
         parts += [main_tables(results)]
     parts += ["### Mean pairwise cosine between client class means\n", cosine_table(root)]
