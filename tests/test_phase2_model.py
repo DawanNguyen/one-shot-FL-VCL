@@ -1661,3 +1661,34 @@ def test_step3_linear_eval_matches_unnormalized_backbone_forward():
     assert summary["one_shot_test_loss"] == pytest.approx(expected_loss)
     assert summary["class_il"]["avg_acc"] == pytest.approx(100.0)
 
+
+@pytest.mark.parametrize(
+    ("cid", "feature_shape", "frozen"),
+    [
+        (0, (1280, 7, 7), True),
+        (1, (512, 7, 7), True),
+        (2, (128, 56, 56), False),
+        (3, (512, 28, 28), False),
+        (4, (512, 7, 7), True),
+    ],
+)
+def test_stage3_offline_backbone_matches_224_architecture(cid, feature_shape, frozen):
+    mixed = import_module("vcl_fpft.faithful_stage3" if PRIVATE else "faithful_stage3")
+    model = mixed.make_backbone(cid, pretrained=False).train()
+    norms = [module for module in model.modules() if isinstance(module, nn.BatchNorm2d)]
+    assert norms and all(module.training is not frozen for module in norms)
+    assert all(parameter.requires_grad is not frozen for norm in norms for parameter in norm.parameters())
+    x = torch.rand(2, 3, 224, 224)
+    shapes = []
+    hook = model.features.register_forward_hook(lambda _m, _x, output: shapes.append(output.shape[1:]))
+    before = [norm.num_batches_tracked.clone() for norm in norms]
+    with torch.no_grad():
+        z = model(x)
+    hook.remove()
+    assert shapes == [feature_shape]
+    assert z.shape == (2, 256)
+    torch.testing.assert_close(z.norm(dim=1), torch.ones(2))
+    assert all(torch.equal(norm.num_batches_tracked, old + int(not frozen)) for norm, old in zip(norms, before))
+    assert model.fc.bias is None and model.neck.elementwise_affine
+    model.eval().train()
+    assert all(module.training is not frozen for module in norms)

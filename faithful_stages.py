@@ -98,9 +98,10 @@ STAGES = ("smoke", "stage1_sensitivity", SENSITIVITY_CONFIRM, *EXTRA_SEED_STAGES
 
 BASELINE_STAGES = ("stage4a_dev", "stage4a_fedavg", "stage4a_cl")
 FEDAVG_EXTRA_STAGE = "stage4a_fedavg"
-EXTRA_SEED_RUN_STAGES = (*EXTRA_SEED_STAGES, FEDAVG_EXTRA_STAGE)
+MIXED_STAGES = ("stage3_smoke", "stage3_iid")
+EXTRA_SEED_RUN_STAGES = (*EXTRA_SEED_STAGES, "stage3_iid", FEDAVG_EXTRA_STAGE)
 SPEED_STAGE = "speedtest"
-ALL_STAGES = STAGES + BASELINE_STAGES + (SPEED_STAGE,)
+ALL_STAGES = STAGES + MIXED_STAGES + BASELINE_STAGES + (SPEED_STAGE,)
 
 
 def _baselines():
@@ -118,6 +119,14 @@ def _speedtest():
     except ImportError:  # pragma: no cover - flat public checkout
         import faithful_speedtest
     return faithful_speedtest
+
+
+def _mixed():
+    try:
+        from . import faithful_stage3
+    except ImportError:  # pragma: no cover - flat public checkout
+        import faithful_stage3
+    return faithful_stage3
 
 
 class StageMismatchError(RuntimeError):
@@ -210,6 +219,8 @@ def stage_plan(
         return _baselines().baseline_plan(stage, root, debug=debug, runtime=runtime)
     if stage == SPEED_STAGE:
         return _speedtest().speed_plan()
+    if stage in MIXED_STAGES:
+        return _mixed().stage_plan(stage)
     if stage not in STAGES:
         raise ValueError(f"Unknown stage {stage!r}. Choose one of {ALL_STAGES}")
     if stage == "smoke":
@@ -378,6 +389,8 @@ def execution_plan(
         return _baselines().fedavg_extra_plan(
             root, debug=debug, runtime=runtime, selection=selection
         )
+    if extra_seeds and stage == "stage3_iid":
+        return _mixed().extra_seed_plan(root, debug, selection)
     if extra_seeds or stage == SENSITIVITY_CONFIRM:
         if extra_seeds:
             if stage not in EXTRA_SEED_STAGES:
@@ -762,6 +775,8 @@ def plan_text(
         return _baselines().plan_text(
             plan, _baselines().BaselineStore(store.root, stage), runtime, debug
         )
+    if stage in MIXED_STAGES:
+        return _mixed().plan_text(plan, store, debug)
     return (
         f"{stage}: {len(plan.clients)} client jobs, {len(plan.servers)} server jobs\n"
         + remaining_work(plan, store, runtime, debug=debug).describe()
@@ -957,6 +972,10 @@ def run_stage(
         stage, root, debug=debug, extra_seeds=extra_seeds, selection=selection
     )
     runtime = runtime or runtime_config(debug=debug)
+    if stage in MIXED_STAGES:
+        if clean:
+            clean_stage(root, stage, selection, extra_seeds=extra_seeds)
+        return _mixed().run_stage(plan, root, runtime, debug=debug, log=log, progress=progress)
     with fa._cuda_fast_mode(fa.FaithfulConfig(runtime=runtime)):
         return _run_stage(stage, plan, root, debug, runtime, clean, log, progress)
 
@@ -1542,6 +1561,8 @@ def cosine_table(root: str | Path) -> str:
 
 
 def report_markdown(stage: str, root: str | Path, *, debug: bool = False) -> str:
+    if stage in MIXED_STAGES:
+        return _mixed().report_markdown(stage, root, debug)
     if stage in BASELINE_STAGES:
         return _baselines().report_markdown(stage, root)
     if stage == SPEED_STAGE:
