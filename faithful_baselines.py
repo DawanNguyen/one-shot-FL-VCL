@@ -21,6 +21,7 @@ import functools
 import hashlib
 import inspect
 import json
+import math
 import pickle
 import time
 from dataclasses import asdict, dataclass, replace
@@ -1073,6 +1074,98 @@ def result_state(path: Path, cfg: BaselineConfig) -> tuple[str, dict[str, Any] |
     return "current", stored
 
 
+def _fedavg_seed_rows(
+    store: BaselineStore,
+    cell: BaselineJob,
+    seeds: tuple[int, ...],
+    runtime: fa.RuntimeConfig,
+    *,
+    debug: bool,
+    compiled: bool,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    rows, unavailable = [], []
+    for seed in seeds:
+        job = replace(cell, seed=seed)
+        cfg = baseline_config(job, runtime, debug=debug)
+        try:
+            state, row = result_state(store.result_path(job), cfg)
+        except stg.StageMismatchError:
+            state, row = "different configuration", None
+        if state == "current" and row is not None:
+            identity = {
+                "schema": RESULT_SCHEMA,
+                "stage": stg.FEDAVG_EXTRA_STAGE,
+                "job": job.key,
+                "method": job.method,
+                "dataset": job.dataset,
+                "partition": job.partition,
+                "sampling": job.sampling,
+                "seed": seed,
+            }
+            record = row.get("record")
+            value = record.get("overall_test_acc") if isinstance(record, dict) else None
+            if any(row.get(key) != expected for key, expected in identity.items()):
+                state = "incompatible result metadata"
+            elif row.get("debug") is not debug or row.get("compiled") is not compiled:
+                state = "different or unknown debug/compilation mode"
+            elif not isinstance(value, (int, float)) or not math.isfinite(value):
+                state = "missing or invalid Overall"
+            else:
+                rows.append(row)
+                continue
+        unavailable.append(f"seed {seed} ({state})")
+    return rows, unavailable
+
+
+def _overall_values(rows: list[dict[str, Any]]) -> list[float]:
+    return [row["record"]["overall_test_acc"] for row in rows]
+
+
+def fedavg_extra_plan(
+    root: str | Path,
+    *,
+    debug: bool,
+    runtime: fa.RuntimeConfig | None,
+    selection: stg.Selection | None,
+) -> BaselinePlan:
+    stage = stg.FEDAVG_EXTRA_STAGE
+    runtime = runtime or fa.RuntimeConfig(
+        device="cpu" if debug else "cuda", compile_backbone=not debug
+    )
+    compiled = compile_enabled(runtime)
+    if not debug and not compiled:
+        raise ValueError("stage4a_fedavg EXTRA_SEEDS requires compiled CUDA training.")
+    cells = tuple(
+        job for job in baseline_plan(stage).jobs if job.seed == CONFIRM_SEEDS[0]
+    )
+    template = BaselinePlan(
+        stage, tuple(replace(cell, seed=seed) for cell in cells for seed in stg.EXTRA_SEEDS)
+    )
+    selected = stg.select_plan(template, selection)
+    store = BaselineStore(root, stage)
+    eligible, notes = set(), []
+    for cell in cells:
+        name = f"{cell.method} {cell.dataset} {cell.partition} {cell.sampling}"
+        rows, unavailable = _fedavg_seed_rows(
+            store, cell, CONFIRM_SEEDS, runtime, debug=debug, compiled=compiled
+        )
+        if unavailable:
+            notes.append(
+                f"Ineligible: {name}: needs all five compatible results (seeds 47-51); "
+                + ", ".join(unavailable)
+            )
+            continue
+        paper = TABLE23[cell.dataset, cell.partition][cell.method]
+        label = fa.compare_to_paper(_overall_values(rows), paper).label
+        if label == fa.INCONCLUSIVE:
+            notes.append(f"Eligible: {name}: inconclusive Overall")
+            eligible.add(replace(cell, seed=0))
+        else:
+            notes.append(f"Ineligible: {name}: Overall decided ({label})")
+    jobs = tuple(job for job in selected.jobs if replace(job, seed=0) in eligible)
+    return BaselinePlan(stage, jobs, tuple(notes))
+
+
 def job_seconds(job: BaselineJob, debug: bool = False) -> float:
     images = stg.DATASETS[job.dataset][0]
     if job.method == "fedavg1":
@@ -1197,19 +1290,27 @@ def run_baseline_stage(
     log=print,
     progress: bool = True,
     selection: stg.Selection | None = None,
+    extra_seeds: bool = False,
 ) -> stg.StageRun:
     """Run missing and stale jobs. A compiled run also replaces eager and unmarked results.
     FedAvg resumes after the last finished round and EWC and MAS after the last finished task."""
+    if clean and extra_seeds:
+        stg.clean_stage(root, stage, selection, extra_seeds=True)
     runtime = runtime or stg.runtime_config(debug=debug)
     store = BaselineStore(root, stage)
     if clean:
         import shutil
 
         shutil.rmtree(store.base, ignore_errors=True)
-    whole = baseline_plan(stage, root, debug=debug, runtime=runtime)
-    plan = stg.select_plan(whole, selection)
-    if debug:
-        plan, whole = limit_for_debug(plan), limit_for_debug(whole)
+    if extra_seeds:
+        plan = whole = stg.execution_plan(
+            stage, root, debug=debug, extra_seeds=True, selection=selection, runtime=runtime
+        )
+    else:
+        whole = baseline_plan(stage, root, debug=debug, runtime=runtime)
+        plan = stg.select_plan(whole, selection)
+        if debug:
+            plan, whole = limit_for_debug(plan), limit_for_debug(whole)
     with fa._cuda_fast_mode(fa.FaithfulConfig(runtime=runtime)):
         return _run_jobs(stage, plan, whole, root, store, debug, runtime, log, progress)
 
@@ -1349,7 +1450,22 @@ def _compilation_warning(results: list[dict[str, Any]]) -> str | None:
     return None
 
 
-def _fedavg_table(results: list[dict[str, Any]]) -> str:
+def _fedavg_row(
+    prefix: str, values: list[float], paper: float | None, *, label: str | None = None
+) -> str:
+    cells = f"{prefix} | {len(values)} | {_ms(values)} | "
+    if paper is not None and len(values) > 1:
+        c = fa.compare_to_paper(values, paper)
+        cells += (
+            f"{c.paper:.2f} | {c.difference:+.2f} | {c.lower:.2f} to {c.upper:.2f} | "
+            f"{label or c.label}"
+        )
+    else:
+        cells += f"{paper if paper is not None else '-'} | - | - | -"
+    return f"| {cells} |"
+
+
+def _fedavg_table(results: list[dict[str, Any]], store: BaselineStore) -> str:
     groups: dict[tuple, list[dict[str, Any]]] = {}
     for r in results:
         groups.setdefault(
@@ -1360,16 +1476,54 @@ def _fedavg_table(results: list[dict[str, Any]]) -> str:
         "| Dataset | Partition | Method | Sampling | Seeds | Overall | Paper | d | 95% interval | Label |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
+    notes = []
+    has_ten_seeds = False
     for (dataset, partition, method, sampling), rows in sorted(groups.items()):
-        values = [r["record"]["overall_test_acc"] for r in rows]
+        prefix = f"{dataset} | {partition} | {names[method]} | {sampling}"
         paper = TABLE23.get((dataset, partition), {}).get(method)
-        cells = f"{dataset} | {partition} | {names[method]} | {sampling} | {len(rows)} | {_ms(values)} | "
-        if paper is not None and len(values) > 1:
-            c = fa.compare_to_paper(values, paper)
-            cells += f"{c.paper:.2f} | {c.difference:+.2f} | {c.lower:.2f} to {c.upper:.2f} | {c.label}"
+        if sampling != "shuffle" or paper is None or not any(
+            row["seed"] in stg.EXTRA_SEEDS for row in rows
+        ):
+            lines.append(_fedavg_row(prefix, _overall_values(rows), paper))
+            continue
+        original = [row for row in rows if row["seed"] in CONFIRM_SEEDS]
+        debug = (original or rows)[0]["debug"]
+        runtime = fa.RuntimeConfig()
+        cell = BaselineJob(method, dataset, partition, CONFIRM_SEEDS[0])
+        base, missing_base = _fedavg_seed_rows(
+            store, cell, CONFIRM_SEEDS, runtime, debug=debug, compiled=not debug
+        )
+        added, missing_extra = _fedavg_seed_rows(
+            store, cell, stg.EXTRA_SEEDS, runtime, debug=debug, compiled=not debug
+        )
+        if missing_base or missing_extra:
+            if original:
+                lines.append(_fedavg_row(prefix, _overall_values(original), paper))
+            notes.append(
+                f"Incomplete extra-seed comparison for {dataset} {partition} {method} "
+                f"({len(base)}/5 original and {len(added)}/5 extra results compatible)."
+            )
         else:
-            cells += f"{paper if paper is not None else '-'} | - | - | -"
-        lines.append(f"| {cells} |")
+            values = _overall_values(base)
+            first = fa.compare_to_paper(values, paper).label
+            lines.append(_fedavg_row(prefix, values, paper))
+            lines.append(
+                _fedavg_row(
+                    prefix,
+                    values + _overall_values(added),
+                    paper,
+                    label=None if first == fa.INCONCLUSIVE else first,
+                )
+            )
+            has_ten_seeds = True
+    if has_ten_seeds:
+        notes.insert(
+            0,
+            "Ten-seed rows show the combined statistics. Their label uses those ten seeds "
+            "when the five-seed label was inconclusive and otherwise keeps the five-seed label.",
+        )
+    if notes:
+        lines.extend(["", *notes])
     return "\n".join(lines)
 
 
@@ -1459,7 +1613,7 @@ def report_markdown(stage: str, root: str | Path) -> str:
     parts.append(
         {
             "stage4a_dev": lambda: _dev_table(results, root),
-            "stage4a_fedavg": lambda: _fedavg_table(results),
+            "stage4a_fedavg": lambda: _fedavg_table(results, BaselineStore(root, stage)),
             "stage4a_cl": lambda: _cl_table(
                 results,
                 read_choice(

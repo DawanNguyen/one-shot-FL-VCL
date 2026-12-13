@@ -97,6 +97,8 @@ STAGES = ("smoke", "stage1_sensitivity", SENSITIVITY_CONFIRM, *EXTRA_SEED_STAGES
 
 
 BASELINE_STAGES = ("stage4a_dev", "stage4a_fedavg", "stage4a_cl")
+FEDAVG_EXTRA_STAGE = "stage4a_fedavg"
+EXTRA_SEED_RUN_STAGES = (*EXTRA_SEED_STAGES, FEDAVG_EXTRA_STAGE)
 SPEED_STAGE = "speedtest"
 ALL_STAGES = STAGES + BASELINE_STAGES + (SPEED_STAGE,)
 
@@ -372,10 +374,14 @@ def execution_plan(
     runtime: fa.RuntimeConfig | None = None,
 ):
     """Decide from full stored grids first, then apply this session's job filters."""
+    if extra_seeds and stage == FEDAVG_EXTRA_STAGE:
+        return _baselines().fedavg_extra_plan(
+            root, debug=debug, runtime=runtime, selection=selection
+        )
     if extra_seeds or stage == SENSITIVITY_CONFIRM:
         if extra_seeds:
             if stage not in EXTRA_SEED_STAGES:
-                raise ValueError(f"EXTRA_SEEDS applies to {EXTRA_SEED_STAGES}")
+                raise ValueError(f"EXTRA_SEEDS applies to {EXTRA_SEED_RUN_STAGES}")
             template = _reseed(stage_plan(stage), stage, EXTRA_SEEDS)
             plan = _extra_seed_plan(template, root, debug)
         else:
@@ -923,8 +929,8 @@ def run_stage(
     `selection` limits the run to some datasets, partitions or seeds of the stage."""
     if clean and (extra_seeds or (selection is not None and selection.active)):
         clean_stage(root, stage, selection, extra_seeds=extra_seeds)  # raises
-    if extra_seeds and stage not in EXTRA_SEED_STAGES:
-        raise ValueError(f"EXTRA_SEEDS applies to {EXTRA_SEED_STAGES}")
+    if extra_seeds and stage not in EXTRA_SEED_RUN_STAGES:
+        raise ValueError(f"EXTRA_SEEDS applies to {EXTRA_SEED_RUN_STAGES}")
     if stage in BASELINE_STAGES:
         return _baselines().run_baseline_stage(
             stage,
@@ -935,6 +941,7 @@ def run_stage(
             log=log,
             progress=progress,
             selection=selection,
+            extra_seeds=extra_seeds,
         )
     if stage == SPEED_STAGE:
         return _speedtest().run_speedtest(
